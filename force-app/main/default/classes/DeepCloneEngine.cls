@@ -76,6 +76,7 @@ public with sharing class DeepCloneEngine {
                 if (r.clearByObject.containsKey(rule)) { clears.addAll(r.clearByObject.get(rule)); }
                 if (r.setByObject.containsKey(rule)) { sets.putAll(r.setByObject.get(rule)); }
             }
+            if (r.neverByObject.containsKey(key)) { clears.addAll(r.neverByObject.get(key)); }
             Set<String> dropped = DROP_FIELDS.containsKey(key) ? DROP_FIELDS.get(key) : new Set<String>();
             Boolean personAccounts = key == 'account' && info.hasPersonAccounts;
             Boolean draftOnly = DeepClonePlan.startsAsDraft(n.objectName) && !sets.containsKey('status') && !clears.contains('status');

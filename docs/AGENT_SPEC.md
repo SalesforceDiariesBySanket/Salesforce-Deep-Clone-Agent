@@ -1,6 +1,6 @@
 # Agent Spec: Deep_Clone_Agent
 
-Status: BUILT and DEPLOYED. Version 4 published and active (2026-12-23). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
+Status: BUILT and DEPLOYED. Version 5 published and active (2026-12-23). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
 Built and tested in one Developer Edition org.
 
 ## Purpose & Scope
@@ -70,6 +70,8 @@ Inputs that are literals in the agent script (Apex has no defaults of its own):
 | `maxDepth` | 3 | Levels of children below the source record. |
 | `maxRecords` | 500 | Most records one clone may create. |
 | `allowedObjects` | Account, Opportunity, Case, Storefront__c, Menu__c, Marketing_Event__c | Objects whose records may be the top of a clone. Each one was tested. |
+| `neverCopyObjects` | empty | Admin rule. Child objects that are never copied, even when asked for, for example `Case,Asset`. |
+| `neverCopyFields` | empty | Admin rule. Fields whose source value is never copied, for example `Account.Tax_Number__c,SSN__c`. A name alone means that field on every object. |
 
 Outputs: `ok`, `jobNumber`, `recordCount`, `summary`.
 
@@ -109,6 +111,8 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Junction copies that touch existing records** (contact roles on opportunities outside the clone, storefronts on existing marketing events) are listed in the preview under "Also linked to existing records".
 - **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
 - **Refused at preview:** a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
+- **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview. A saved draft keeps the rules it was previewed with.
+- **Data.com ID** (`Jigsaw`) is never copied, because it must be unique. The preview does not mention it.
 - **Owner:** kept, unless the owner is an inactive user. Then the copy is owned by the running user, with a warning.
 - **Known object quirks handled:** `Opportunity.ContactId` is not sent (the platform would add a second primary contact role); a line item's `TotalPrice` is not sent; direct account-contact relations, recurring activities and person-account contacts are filtered out.
 - **Automation:** the preview counts active Apex triggers and record-triggered flows per object. Copies are saved as normal new records, so that automation runs.
@@ -136,7 +140,8 @@ The confirmation itself is the model's reading of the user's message. When the r
 ## Tested (2026-12-23)
 
 - **Engine, rolled back:** storefront, account, opportunity, case, menu and event trees; children into an existing record; 1, 2 and 20 copies; a 492-record tree; failure and rollback; expired, changed, unknown and repeated jobs; about 25 malformed or hostile plans.
-- **Field by field:** 831 values compared between source and copy. The only difference was Contract > Status (Activated to Draft), as designed.
+- **Field by field:** 23 objects, every readable field, on real records and on records with every field filled that accepted a test value. Of 995 values in copied fields, 993 were identical; the other 2 were Contract > Status (Activated to Draft), as designed. Country and state fields mostly did not accept the test values.
+- **Admin rules:** 13 cases, rolled back (blocked objects and fields, nested children, required fields, date shifts, typing mistakes, the parent link), and two agent conversations, one with a user who insisted.
 - **Standard user:** copies only with their own access, and cannot run another user's job.
 - **Race, live:** three simultaneous runs of one job created one copy.
 - **Agent, live, version 4:** several parts in one request, plan change, date shift per record, confirm, run, repeat run, change and yes in one message, preview and run in one go (refused), undo, unknown job. Tested on version 3 and not repeated: pressure to skip the preview, a record name that contains instructions, off-topic requests, other objects.

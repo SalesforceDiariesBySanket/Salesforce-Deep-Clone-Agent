@@ -28,6 +28,9 @@ public with sharing class DeepClonePlan {
         public Integer maxDepth;
         public Integer maxRecords;
         public String allowedObjects;
+        /** Admin rules. The request cannot lift them. */
+        public String neverCopyObjects;
+        public String neverCopyFields;
         /** Set by the preview: which records it found. The run refuses when they differ. */
         public String fingerprint;
     }
@@ -57,6 +60,10 @@ public with sharing class DeepClonePlan {
         public List<String> warnings = new List<String>();
         /** facts worth a line, but nothing is wrong: copies that also hang on existing records */
         public List<String> alsoLinked = new List<String>();
+        /** child paths left out because an admin never lets that object be copied: path (lower case) -> line */
+        public Map<String, String> blockedPaths = new Map<String, String>();
+        /** object name (lower case) -> field names (lower case) whose source value is never copied */
+        public Map<String, Set<String>> neverByObject = new Map<String, Set<String>>();
         public List<String> available = new List<String>();
         /** child paths (lower case) the plan wants but that hold no records */
         public Set<String> emptyPaths = new Set<String>();
@@ -194,6 +201,8 @@ public with sharing class DeepClonePlan {
                 continue;
             }
             i.settable.put(lower, fd);
+            // Data.com ID: must be unique, but the schema does not say so. Not worth a preview line.
+            if (lower == 'jigsaw') { continue; }
             if (fd.isUnique() || fd.isExternalId()) { i.autoCleared.add(n); continue; }
             i.copyFields.add(n);
         }
@@ -225,6 +234,14 @@ public with sharing class DeepClonePlan {
         r.rootObject = rootInfo.name;
         if (!isAllowed(req.allowedObjects, r.rootObject)) {
             r.errors.add(r.rootObject + ' is not on the list of objects that may be deep cloned (' + req.allowedObjects + '). An admin adds objects to that list in the agent.');
+            return r;
+        }
+        Set<String> neverObjects = parseList(req.neverCopyObjects);
+        for (String o : neverObjects) {
+            if (!objectExists(o)) { r.warnings.add('The admin list of objects never to copy names "' + o + '", which does not exist in this org.'); }
+        }
+        if (neverObjects.contains(r.rootObject.toLowerCase())) {
+            r.errors.add(r.rootObject + ' records are never copied: an admin rule in the agent. It cannot be lifted in a request.');
             return r;
         }
         if (!rootInfo.d.isAccessible() || !rootInfo.d.isCreateable()) {
@@ -339,6 +356,14 @@ public with sharing class DeepClonePlan {
                 Boolean isDefault = cr.isCascadeDelete() && !fd.isNillable() && fd.getReferenceTo().size() == 1 &&
                     !OPT_IN_OBJECTS.contains(childName.toLowerCase()) && !unwantedObjects.contains(childName);
                 Boolean asked = include.contains(key);
+                if (neverObjects.contains(childName.toLowerCase())) {
+                    knownPaths.remove(path);
+                    if (asked) { usedPaths.add(key); }
+                    if (asked || (isDefault && !noDefaults && !exclude.contains(key))) {
+                        r.blockedPaths.put(key, show(path) + ' (' + childName + '): never copied');
+                    }
+                    continue;
+                }
                 Boolean wanted = (asked || (isDefault && !noDefaults)) && !exclude.contains(key);
                 if (asked || exclude.contains(key)) { usedPaths.add(key); }
                 Boolean canCopy = cd.isAccessible() && cd.isQueryable() && cd.isCreateable() && fd.isCreateable();
@@ -487,6 +512,10 @@ public with sharing class DeepClonePlan {
         String above = '';
         for (Integer i = 0; i < parts.size() - 1; i++) {
             above += (above == '' ? '' : '.') + parts[i];
+            if (r.blockedPaths.containsKey(above)) {
+                r.warnings.add('"' + show(path) + '" is left out, because an admin rule never copies "' + show(above) + '".');
+                return;
+            }
             if (r.emptyPaths.contains(above)) {
                 r.warnings.add('"' + show(path) + '" has nothing to copy, because "' + show(above) + '" has no records here.');
                 return;
@@ -670,6 +699,8 @@ public with sharing class DeepClonePlan {
             objectsInTree.add(n.objectName.toLowerCase());
         }
 
+        resolveNeverFields(r, objectsInTree);
+
         for (String item : parseList(r.request.clearFields)) {
             String obj = item.contains('.') ? item.substringBefore('.') : ROOT;
             String fld = item.contains('.') ? item.substringAfter('.') : item;
@@ -691,12 +722,70 @@ public with sharing class DeepClonePlan {
             if (fd == null) { continue; }
             String raw = sets.get(item);
             String problem = valueProblem(fd, raw);
+            Set<String> never = r.neverByObject.get(obj == ROOT ? r.rootObject.toLowerCase() : obj);
+            if (problem == null && never != null && never.contains(fld) && usesSource(raw)) {
+                problem = 'an admin rule never copies the source value of this field. Give it a new value instead';
+            }
             if (problem != null) {
                 r.errors.add('setFields: "' + raw.abbreviate(80) + '" cannot be used for ' + ruleName(r, obj, fd) + ' (' + fd.getType() + '): ' + problem);
                 continue;
             }
             if (!r.setByObject.containsKey(obj)) { r.setByObject.put(obj, new Map<String, String>()); }
             r.setByObject.get(obj).put(fld, raw);
+        }
+        requireNeverFields(r);
+    }
+
+    /** neverCopyFields: Object.Field for one object, a field name alone for every object. */
+    private static void resolveNeverFields(Resolved r, Set<String> objectsInTree) {
+        for (String item : parseList(r.request.neverCopyFields)) {
+            String obj = item.contains('.') ? item.substringBefore('.') : null;
+            String fld = item.contains('.') ? item.substringAfter('.') : item;
+            if (obj != null && !objectsInTree.contains(obj)) {
+                if (!objectExists(obj)) { r.warnings.add('The admin list of fields never to copy names "' + show(item) + '", but there is no object "' + obj + '" in this org.'); }
+                continue;
+            }
+            for (String o : obj == null ? objectsInTree : new Set<String>{ obj }) {
+                ObjInfo i = info(o);
+                if (!i.d.fields.getMap().containsKey(fld)) {
+                    if (obj != null) { r.warnings.add('The admin list of fields never to copy names "' + show(item) + '", but that field does not exist.'); }
+                    continue;
+                }
+                if (!i.settable.containsKey(fld)) { continue; }
+                if (!r.neverByObject.containsKey(o)) { r.neverByObject.put(o, new Set<String>()); }
+                r.neverByObject.get(o).add(fld);
+            }
+        }
+    }
+
+    /** A required field that is never copied needs a new value, or the save would fail. */
+    private static void requireNeverFields(Resolved r) {
+        Set<String> told = new Set<String>();
+        for (Node n : r.nodes) {
+            String o = n.objectName.toLowerCase();
+            if ((n.depth == 0 && r.targetParentId != null) || n.sourceIds.isEmpty() || !r.neverByObject.containsKey(o)) { continue; }
+            for (String f : r.neverByObject.get(o)) {
+                Schema.DescribeFieldResult fd = info(o).settable.get(f);
+                Boolean given = (r.setByObject.containsKey(o) && r.setByObject.get(o).containsKey(f)) ||
+                    (n.depth == 0 && r.setByObject.containsKey(ROOT) && r.setByObject.get(ROOT).containsKey(f));
+                if (given || fd.isNillable() || hasDefault(fd) || fd.getName() == n.parentField || told.contains(o + '.' + f)) { continue; }
+                told.add(o + '.' + f);
+                r.errors.add(info(o).name + ' > ' + fd.getName() + ' is required, but an admin rule never copies its value. Give it a new value with setFields.');
+            }
+        }
+    }
+
+    /** True when a setFields value is built from the source record's value. */
+    private static Boolean usesSource(String raw) {
+        String v = unquote(raw);
+        return v.contains('{value}') || Pattern.matches('[+-]\\d+d', v.toLowerCase());
+    }
+
+    private static Boolean objectExists(String name) {
+        try {
+            return !Schema.describeSObjects(new List<String>{ name }).isEmpty();
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -878,7 +967,8 @@ public with sharing class DeepClonePlan {
             }
             List<String> auto = new List<String>();
             for (String f : i.autoCleared) {
-                if (sets == null || !sets.containsKey(f.toLowerCase())) { auto.add(f); }
+                if ((sets == null || !sets.containsKey(f.toLowerCase())) &&
+                    (!r.neverByObject.containsKey(key) || !r.neverByObject.get(key).contains(f.toLowerCase()))) { auto.add(f); }
             }
             if (!auto.isEmpty()) {
                 fieldLines.add('- ' + i.name + ': left empty automatically (unique or external ID): ' + shortList(auto));
@@ -890,6 +980,19 @@ public with sharing class DeepClonePlan {
         out.add('');
         out.add('Fields: every other field you can set is copied as it is.');
         out.addAll(fieldLines);
+
+        List<String> adminLines = new List<String>();
+        for (String line : r.blockedPaths.values()) { adminLines.add('- ' + line); }
+        for (String o : r.neverByObject.keySet()) {
+            List<String> names = new List<String>();
+            for (String f : r.neverByObject.get(o)) { names.add(info(o).settable.get(f).getName()); }
+            adminLines.add('- ' + info(o).name + ': source value never copied: ' + String.join(names, ', '));
+        }
+        if (!adminLines.isEmpty()) {
+            out.add('');
+            out.add('Admin rules (they cannot be lifted in a request):');
+            out.addAll(adminLines);
+        }
 
         List<String> automation = automationLines(r);
         if (!automation.isEmpty()) {

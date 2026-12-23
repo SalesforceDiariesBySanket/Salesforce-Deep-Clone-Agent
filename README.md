@@ -37,6 +37,7 @@ What keeps it under control:
 | Checks for changes | If the records to copy changed after the preview, the job expires. |
 | All or nothing | Any save error rolls back the whole clone. |
 | Your access only | You can copy only what you can read and create. |
+| Admin rules | Objects and fields on two lists are never copied, whoever asks. |
 | Limits | 3 levels of children, 500 records, and only the objects on a list. |
 
 ## Setup
@@ -65,6 +66,8 @@ with allowedObjects = "Account,Opportunity,Case,Storefront__c,Menu__c,Marketing_
 ```
 
 This list covers the record you start from. Its children don't need to be on it.
+
+To keep some things from ever being copied, fill in the two lists below it. Both are empty to begin with. See [Admin rules](#admin-rules).
 
 **3. Deploy the object and the Apex classes**
 
@@ -141,7 +144,7 @@ Each opportunity's own close date moved by a year: 31 Dec 2026 became 31 Dec 202
 
 **Copied without asking:** child records that can't exist without their parent, such as opportunity products and contracts. The preview lists them and you can leave them out. Files, notes, tasks, events and emails are copied only when you ask.
 
-**Not copied:** formula, auto-number and system fields. Unique and external ID fields are left empty. Contracts and orders start as Draft, because Salesforce doesn't allow creating activated ones.
+**Not copied:** formula, auto-number and system fields. Unique and external ID fields and the Data.com ID are left empty. Contracts and orders start as Draft, because Salesforce doesn't allow creating activated ones.
 
 ## Test it
 
@@ -194,14 +197,15 @@ It deletes only the records that job created. Records you added to the copy afte
 
 Tested on 23 December 2026 in one Developer Edition org:
 
-- 831 field values compared between source and copy. The only difference was the contract status, which is intended.
+- Every readable field on 23 objects, compared between source and copy. Of 995 values in copied fields, 993 were identical. The other 2 were the contract status, which is intended.
+- The admin rules, in 13 cases and with a user who insisted.
 - A tree of 492 records, copied in under 2 seconds.
 - Three simultaneous runs of one job, which made one copy.
 - A standard user, who could copy only with their own access.
 - About 25 malformed or hostile requests, including a record name that contained instructions.
 - The full conversation in Coworker, shown in the screenshots.
 
-**Not tested:** installing into a second org, an org with many triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](docs/AGENT_SPEC.md#tested-2026-12-23).
+**Not tested:** most country and state fields (they rejected the test values), installing into a second org, an org with many triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](docs/AGENT_SPEC.md#tested-2026-12-23).
 
 ## Change the limits
 
@@ -214,6 +218,20 @@ The limits are plain values in [Deep_Clone_Agent.agent](force-app/main/default/a
 | `maxRecords` | 500 | Most records one clone may create |
 | `draftValidMinutes` | 60 | How long a preview stays valid |
 | `minReadSeconds` | 15 | Shortest time between a preview and its run |
+
+### Admin rules
+
+Two more values in the same place decide what is never copied. Users can't lift them in the chat, and the preview shows what they left out.
+
+```
+with neverCopyObjects = "Case,Asset"
+with neverCopyFields = "Account.Tax_Number__c,SSN__c"
+```
+
+- **Objects:** child records of these objects are left out, together with everything below them.
+- **Fields:** write `Object.Field` for one object, or a field name alone for that field on every object. The source value is never copied, but a user can still give the field a new value.
+- **Required fields:** if you block one, users must give it a value in every clone.
+- **Typing mistakes:** a name that doesn't exist gives a warning in the preview.
 
 ## Known limits
 

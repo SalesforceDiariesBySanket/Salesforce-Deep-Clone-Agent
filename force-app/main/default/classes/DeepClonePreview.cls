@@ -4,8 +4,8 @@
  * The summary it returns is the engine's own reading of the request, so what the user confirms
  * is what will run. The run action takes only the job number.
  *
- * maxDepth, maxRecords and allowedObjects have no defaults here: the agent passes them as
- * literals, so the limits live in one visible place (the agent script).
+ * maxDepth, maxRecords, allowedObjects and the two never-copy lists have no defaults here: the
+ * agent passes them as literals, so the limits live in one visible place (the agent script).
  */
 public with sharing class DeepClonePreview {
 
@@ -42,6 +42,12 @@ public with sharing class DeepClonePreview {
 
         @InvocableVariable(required=true label='Allowed Objects' description='Comma-separated API names of the objects whose records may be deep cloned.')
         public String allowedObjects;
+
+        @InvocableVariable(label='Never Copy Objects' description='Admin rule. Comma-separated API names of child objects that are never copied, even when asked for.')
+        public String neverCopyObjects;
+
+        @InvocableVariable(label='Never Copy Fields' description='Admin rule. Comma-separated fields whose source value is never copied. Object.Field for one object, a field name alone for every object.')
+        public String neverCopyFields;
     }
 
     public class Response {
@@ -90,6 +96,8 @@ public with sharing class DeepClonePreview {
         p.maxDepth = q.maxDepth == null ? 0 : q.maxDepth.intValue();
         p.maxRecords = q.maxRecords == null ? 0 : q.maxRecords.intValue();
         p.allowedObjects = q.allowedObjects;
+        p.neverCopyObjects = q.neverCopyObjects;
+        p.neverCopyFields = q.neverCopyFields;
 
         DeepClonePlan.Resolved r;
         try {
