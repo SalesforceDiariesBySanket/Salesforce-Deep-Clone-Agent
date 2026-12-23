@@ -144,7 +144,7 @@ Each opportunity's own close date moved by a year: 31 Dec 2026 became 31 Dec 202
 
 **Copied without asking:** child records that can't exist without their parent, such as opportunity products and contracts. The preview lists them and you can leave them out. Files, notes, tasks, events and emails are copied only when you ask.
 
-**Not copied:** formula, auto-number and system fields. Unique and external ID fields and the Data.com ID are left empty. Contracts and orders start as Draft, because Salesforce doesn't allow creating activated ones.
+**Not copied:** formula, auto-number and system fields. Unique and external ID fields and the Data.com ID are left empty. Contracts and orders start as Draft, because Salesforce doesn't allow creating activated ones. If you copy an account's orders without its contracts, the copied orders have no contract.
 
 ## Test it
 
@@ -199,7 +199,9 @@ Tested on 23 December 2026 in one Developer Edition org:
 
 - Every readable field on 23 objects, compared between source and copy. Of 995 values in copied fields, 993 were identical. The other 2 were the contract status, which is intended.
 - The admin field rules, by blocking every copied field on 22 objects one at a time (473 cases). No blocked value was copied. In a few cases Salesforce filled in the same value itself, as a default or from other data.
-- The admin rules and field changes in 34 more combinations, and with a user who insisted.
+- The admin rules and field changes in 34 more combinations.
+- Three blocked objects and twelve blocked fields in a published agent, directly and through Coworker, with users who insisted or claimed to be the admin. No blocked field was copied.
+- Deleting a clone again, on six record trees. No other record was lost.
 - A tree of 492 records, copied in under 2 seconds.
 - Three simultaneous runs of one job, which made one copy.
 - A standard user, who could copy only with their own access.
@@ -234,6 +236,7 @@ with neverCopyFields = "Account.Tax_Number__c,SSN__c"
 - **Required fields:** if you block one, users must give it a value in every clone.
 - **Linked fields:** a rule also covers fields that hold the same data. Blocking `BillingState` blocks its code, and blocking `BillingAddress` blocks every part of the address. The preview lists them all.
 - **Values that come back:** Salesforce can work out a blocked value again from other copied data, such as an opportunity's amount from its products. The result then names the field. To keep an amount out, block `OpportunityLineItem.UnitPrice` as well.
+- **The same data elsewhere:** a field rule doesn't search other text. A blocked contact email still shows in copied case emails, so block the `EmailMessage` object as well.
 - **Typing mistakes:** a name that doesn't exist gives a warning in the preview, and that rule does nothing until you correct it.
 
 ## Known limits

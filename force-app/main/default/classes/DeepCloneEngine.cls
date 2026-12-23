@@ -42,8 +42,12 @@ public with sharing class DeepCloneEngine {
      *   Opportunity.ContactId makes the platform add a primary contact role by itself, which
      *   would double the roles copied through OpportunityContactRoles.
      *   A line item accepts UnitPrice or TotalPrice, not both.
+     *   An email's ValidatedFromAddress repeats FromAddress but only accepts this org's own senders.
+     *   Its ActivityId would tie the copy to the original email's task: deleting the copy would then
+     *   delete that task. Without it Salesforce makes a new task for the copy when one is needed.
      */
     private static final Map<String, Set<String>> DROP_FIELDS = new Map<String, Set<String>>{
+        'emailmessage' => new Set<String>{ 'validatedfromaddress', 'activityid' },
         'opportunity' => new Set<String>{ 'contactid' },
         'opportunitylineitem' => new Set<String>{ 'totalprice' },
         'quotelineitem' => new Set<String>{ 'totalprice' }
@@ -144,6 +148,7 @@ public with sharing class DeepCloneEngine {
                                 res.warnings.add(info.name + ' > ' + f + ' is required and points at a record that is copied later, so the copies keep pointing at the original record.');
                             }
                         }
+                        if (key == 'order' && lf == 'contractid' && DeepClonePlan.losesContract(r, row)) { continue; }
                         if (lf == 'ownerid' && inactiveOwners.contains(ref)) {
                             c.put(f, UserInfo.getUserId());
                             if (!warned.contains('owner')) {

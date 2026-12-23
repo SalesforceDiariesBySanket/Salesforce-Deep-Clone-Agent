@@ -525,9 +525,10 @@ public with sharing class DeepClonePlan {
                     continue;
                 }
                 if (rows.size() > maxRecords) { overCap = true; }
+                Set<Id> emailTasks = childName == 'Task' ? tasksOfCopiedEmails(r, rows) : new Set<Id>();
                 for (SObject row : rows) {
                     // A record reachable by two paths is copied once, on the first path.
-                    if (r.allSourceIds.contains(row.Id)) { continue; }
+                    if (r.allSourceIds.contains(row.Id) || emailTasks.contains(row.Id)) { continue; }
                     r.allSourceIds.add(row.Id);
                     child.sourceIds.add(row.Id);
                 }
@@ -578,11 +579,24 @@ public with sharing class DeepClonePlan {
 
         if (withAvailable && !overCap && !tooWide) {
             warnAboutOutsideParents(r);
+            warnAboutContracts(r);
             for (Node n : r.nodes) {
                 if (leftOut.containsKey(n)) { scanAvailable(r, n, leftOut.get(n)); }
             }
         }
         return r;
+    }
+
+    /** Salesforce makes the task of an email by itself, also for a copied email. Copying it as well would double it. */
+    private static Set<Id> tasksOfCopiedEmails(Resolved r, List<SObject> tasks) {
+        Set<Id> found = new Set<Id>();
+        Boolean emails = false;
+        for (Node n : r.nodes) { if (n.objectName == 'EmailMessage') { emails = true; } }
+        if (!emails || tasks.isEmpty()) { return found; }
+        for (EmailMessage m : [SELECT Id, ActivityId FROM EmailMessage WHERE ActivityId IN :tasks WITH USER_MODE]) {
+            if (r.allSourceIds.contains(m.Id)) { found.add(m.ActivityId); }
+        }
+        return found;
     }
 
     /** An included path that was never reached: wrong name, too deep, parent left out, or simply empty. */
@@ -676,6 +690,28 @@ public with sharing class DeepClonePlan {
                 r.alsoLinked.add(show(n.path) + ': ' + (counts.get(o) * r.copies) + ' of the new records will also show up on existing ' + o + ' records.');
             }
         }
+    }
+
+    /**
+     * An order's contract must belong to the order's account. When the account is copied and the contract
+     * is not, the engine leaves the link out (losesContract), and the plan says so.
+     */
+    private static void warnAboutContracts(Resolved r) {
+        for (Node n : r.nodes) {
+            if (n.objectName != 'Order' || n.sourceIds.isEmpty() || !info('Order').settable.containsKey('contractid') || Limits.getQueries() > 90) { continue; }
+            Integer count = 0;
+            for (SObject row : Database.queryWithBinds('SELECT AccountId, ContractId FROM Order WHERE Id IN :ids AND ContractId != null',
+                    new Map<String, Object>{ 'ids' => n.sourceIds }, AccessLevel.USER_MODE)) {
+                if (losesContract(r, row)) { count++; }
+            }
+            if (count > 0) {
+                r.warnings.add(show(n.path) + ': ' + count + ' source order(s) belong to a contract that is not copied. Their copies have no contract, because a contract of another account cannot be used.');
+            }
+        }
+    }
+
+    public static Boolean losesContract(Resolved r, SObject order) {
+        return r.allSourceIds.contains((Id) order.get('AccountId')) && !r.allSourceIds.contains((Id) order.get('ContractId'));
     }
 
     private static String unknownPath(String inputName, String path, Set<String> knownPaths) {
@@ -822,11 +858,12 @@ public with sharing class DeepClonePlan {
             Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'setFields', obj, fld);
             if (fd == null) { continue; }
             String raw = sets.get(item);
-            String problem = valueProblem(fd, raw);
-            Set<String> never = r.neverByObject.get(obj == ROOT ? r.rootObject.toLowerCase() : obj);
-            if (problem == null && never != null && never.contains(fld) && usesSource(raw)) {
-                problem = 'an admin rule never copies the source value of this field. Give it a new value instead';
-            }
+            String objName = obj == ROOT ? r.rootObject.toLowerCase() : obj;
+            Set<String> never = r.neverByObject.get(objName);
+            String problem = never != null && never.contains(fld) && usesSource(raw)
+                ? 'an admin rule never copies the source value of this field. Give it a new value instead'
+                : placeholderProblem(info(objName), raw);
+            if (problem == null) { problem = valueProblem(fd, raw); }
             if (problem != null) {
                 r.errors.add('setFields: "' + raw.abbreviate(80) + '" cannot be used for ' + ruleName(r, obj, fd) + ' (' + fd.getType() + '): ' + problem);
                 continue;
@@ -906,21 +943,37 @@ public with sharing class DeepClonePlan {
         }
     }
 
+    /**
+     * {Email} or [Email] asks for the value of another field, which setFields cannot do. Refused, because
+     * it would be saved as that very text. Square brackets only count when they hold a field name.
+     */
+    private static String placeholderProblem(ObjInfo i, String raw) {
+        Matcher m = Pattern.compile('([{\\[])\\s*!?\\s*([A-Za-z][\\w.]*)\\s*[}\\]]').matcher(unquote(raw));
+        while (m.find()) {
+            String name = m.group(2).toLowerCase();
+            if (name == 'value') { continue; }
+            String fld = name.contains('.') ? name.substringAfterLast('.') : name;
+            if (m.group(1) == '{' || i.d.fields.getMap().containsKey(fld)) {
+                return 'the value of another field cannot be put here. Only {value}, the source value of this same field, is filled in';
+            }
+        }
+        return null;
+    }
+
     /** Why a value cannot work for a field, as far as the schema can tell. Null when it looks fine. */
     private static String valueProblem(Schema.DescribeFieldResult fd, String raw) {
         String v = unquote(raw);
         if (isNullWord(raw)) {
             return fd.isNillable() ? null : 'the field is required and cannot be empty';
         }
+        if (v.contains('{value}') && fd.getSoapType() != Schema.SoapType.STRING) { return '{value} only works in text fields'; }
         Object value;
         try {
             value = convert(fd, raw, null);
         } catch (Exception e) {
             return e.getMessage();
         }
-        if (v.contains('{value}')) {
-            return fd.getSoapType() == Schema.SoapType.STRING ? null : '{value} only works in text fields';
-        }
+        if (v.contains('{value}')) { return null; }
         if (fd.getSoapType() == Schema.SoapType.STRING && fd.getLength() > 0 && v.length() > fd.getLength()) {
             return 'it has ' + v.length() + ' characters and the field holds ' + fd.getLength();
         }
@@ -986,7 +1039,7 @@ public with sharing class DeepClonePlan {
 
     /** Also turns [value] into {value}: a Coworker skill cannot carry curly braces in its text. */
     private static String unquote(String raw) {
-        String v = raw == null ? '' : raw.trim().replace('[value]', '{value}');
+        String v = raw == null ? '' : raw.trim().replaceAll('(?i)[\\[{]\\s*value\\s*[}\\]]', '{value}');
         if (v.length() >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith('\'') && v.endsWith('\'')))) {
             v = v.substring(1, v.length() - 1);
         }

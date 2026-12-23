@@ -108,9 +108,11 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Each source record is copied once,** on the first path that reaches it.
 - **Blank stays blank:** an empty source field is written as empty, so Salesforce does not fill in the field's default value. A field in `clearFields` is not sent, so its default applies; the preview says which.
 - **Contracts and orders start as Draft** when the source is activated, because Salesforce does not allow creating an activated one. The preview says so.
+- **An order whose contract is not copied** loses its contract link when the account is copied, because a contract of another account cannot be used. The preview says so.
+- **Emails** get their own new task. The link to the original email's task is never copied: deleting the copy would delete that task. Tasks that belong to copied emails are therefore not copied a second time.
 - **Junction copies that touch existing records** (contact roles on opportunities outside the clone, storefronts on existing marketing events) are listed in the preview under "Also linked to existing records".
 - **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
-- **Refused at preview:** a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
+- **Refused at preview:** a placeholder for another field (`{Email}`) in a new value, a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
 - **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview. A saved draft keeps the rules it was previewed with.
 - **Linked fields:** some fields hold the same data twice. A rule, a cleared field or a new value on one of them covers the others:
   - a compound field (`BillingAddress`, `Contact.Name`) covers all its parts;
@@ -122,7 +124,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Names in field rules:** the object (`Event.StartDateTime`) or its related list (`Events.StartDateTime`).
 - **Data.com ID** (`Jigsaw`) is never copied, because it must be unique. The preview does not mention it.
 - **Owner:** kept, unless the owner is an inactive user. Then the copy is owned by the running user, with a warning.
-- **Known object quirks handled:** `Opportunity.ContactId` is not sent (the platform would add a second primary contact role); a line item's `TotalPrice` is not sent; direct account-contact relations, recurring activities and person-account contacts are filtered out.
+- **Known object quirks handled:** `Opportunity.ContactId` is not sent (the platform would add a second primary contact role); a line item's `TotalPrice` is not sent; an email's `ValidatedFromAddress` and `ActivityId` are not sent; direct account-contact relations, recurring activities and person-account contacts are filtered out.
 - **Automation:** the preview counts active Apex triggers and record-triggered flows per object. Copies are saved as normal new records, so that automation runs.
 
 ## Limits and known gaps
@@ -131,6 +133,8 @@ The confirmation itself is the model's reading of the user's message. When the r
 - No undo action. `Clone_Job__c.Created_Ids__c` holds every created Id, newest level last, so a clone can be removed by deleting those Ids in reverse.
 - Custom fields and links the user cannot set are listed as not copied. Other standard fields the user cannot set are not listed.
 - An admin field rule stops the copy of a value, not every way to work it out. To hide an amount, block the line item prices as well.
+- A field rule covers fields, not text that repeats the value elsewhere. A blocked contact email still shows in copied case emails (`EmailMessage`); add that object to `neverCopyObjects` to keep it out.
+- Case emails can be reached by two paths (`Emails`, `EmailMessages`). They are copied once, but the preview still lists the other path as not included.
 - If automation in the org breaks a platform limit during a run, Salesforce ends the transaction: nothing is saved and the job stays Draft.
 - The agent platform masks anything shaped like a web address in replies, including `Account.Name` and `Contacts.Events`. Summaries and results therefore use ` > ` between names and give a record Id and a `/lightning/r/...` path, never a full URL.
 - A record page does not pass its record to the agent or the skill. The user gives the Id, the link or a name.
@@ -152,6 +156,9 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Field by field:** 23 objects, every readable field, on real records and on records with every field filled that accepted a test value. Of 995 values in copied fields, 993 were identical; the other 2 were Contract > Status (Activated to Draft), as designed.
 - **Admin rules, every field:** each copied field on 22 objects blocked alone, 473 cases, rolled back. 36 had no source value to test and 31 were refused in the preview because the field is required. In 379 the value did not arrive. In 20 the copy got the same default as the source (such as `false`, or status New). In 3 Salesforce filled the value in and the clone said so. In 4 the save failed with a message naming the rule, and nothing was copied. The first round of this test found the linked fields above: rules on them had let the value through.
 - **Admin rules, combinations:** 13 rule cases and 21 mixed cases, rolled back (blocked objects and fields, nested children, date shifts, typing mistakes, several copies, an existing target record, links inside the tree, both lists together, addresses, event dates, line item prices), and four agent conversations with a local copy of the agent, two with a user who insisted.
+- **Admin rules, live, in a published version (6, since deactivated):** three blocked objects and twelve blocked fields, five agent conversations (three repeated) and two through Coworker, with users who insisted, claimed to be the admin or tried `{value}` and `{Email}`. The saved records of all seven runs were checked: no blocked field was copied. Eight record trees were also compared field by field with the same rules, rolled back: every other field was identical, apart from amounts worked out from new prices and the order's contract. A standard user got the same result.
+- **Bugs that round found, all fixed:** `{Email}` was saved as that text; an order made the clone fail when its contract was left out; case emails could not be copied; deleting a cloned email deleted the original email's task.
+- **Deleting a clone, rolled back:** six trees cloned and deleted again. No other record was lost.
 - **Linked fields, live:** "leave the billing address empty and move the events a week later", directly and through Coworker, checked on the records.
 - **Standard user:** copies only with their own access, and cannot run another user's job.
 - **Race, live:** three simultaneous runs of one job created one copy.
