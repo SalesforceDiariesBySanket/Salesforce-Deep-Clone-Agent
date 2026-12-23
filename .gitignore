@@ -1,0 +1,13 @@
+# Salesforce CLI
+.sf/
+.sfdx/
+
+# Written by "sf agent publish"; the source is aiAuthoringBundles
+force-app/main/default/aiAgents/
+force-app/main/default/aiAgentDefinitionVersions/
+force-app/main/default/bots/
+force-app/main/default/genAiPlannerBundles/
+
+__pycache__/
+.vscode/
+.env

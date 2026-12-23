@@ -1,0 +1,1058 @@
+/**
+ * Deep clone, part 1: turns a clone request into a resolved plan (which records, which fields)
+ * and a summary the user can confirm.
+ *
+ * Data access only. Every judgement call (what to include, which fields to change) arrives as
+ * an input from the agent. The only defaults here are schema facts:
+ *   - a child is copied by default only when it cannot exist without its parent
+ *     (required parent field + cascade delete);
+ *   - unique and external ID fields are not copied;
+ *   - system objects (feeds, history, shares) are never copied.
+ *
+ * Reads run in user mode, so a user can only clone what they can see.
+ */
+public with sharing class DeepClonePlan {
+
+    public class PlanException extends Exception {}
+
+    /** The request as the agent sends it. Stored as JSON on Clone_Job__c.Plan__c. */
+    public class Request {
+        public String sourceRecord;
+        public String targetParent;
+        public String includeChildren;
+        public String excludeChildren;
+        public String clearFields;
+        public String setFields;
+        public String childFilters;
+        public Integer copies;
+        public Integer maxDepth;
+        public Integer maxRecords;
+        public String allowedObjects;
+        /** Set by the preview: which records it found. The run refuses when they differ. */
+        public String fingerprint;
+    }
+
+    /** One level of the tree: the records of one child relationship (or the root itself). */
+    public class Node {
+        public String path = '';
+        public String objectName;
+        public String parentField;
+        public Integer depth = 0;
+        public Boolean byDefault = false;
+        public String filter;
+        public List<Id> sourceIds = new List<Id>();
+    }
+
+    public class Resolved {
+        public Request request;
+        public Id sourceId;
+        public Id targetParentId;
+        public String rootObject;
+        public String rootName;
+        public Integer copies = 1;
+        public Integer total = 0;
+        public List<Node> nodes = new List<Node>();
+        public Set<Id> allSourceIds = new Set<Id>();
+        public List<String> errors = new List<String>();
+        public List<String> warnings = new List<String>();
+        /** facts worth a line, but nothing is wrong: copies that also hang on existing records */
+        public List<String> alsoLinked = new List<String>();
+        public List<String> available = new List<String>();
+        /** child paths (lower case) the plan wants but that hold no records */
+        public Set<String> emptyPaths = new Set<String>();
+        /** queries the walk itself used, to judge whether the run fits the platform limits */
+        public Integer walkQueries = 0;
+        /** object name (lower case), or ROOT for the record itself -> field names (lower case) not to copy */
+        public Map<String, Set<String>> clearByObject = new Map<String, Set<String>>();
+        /** object name (lower case), or ROOT -> field name (lower case) -> raw value */
+        public Map<String, Map<String, String>> setByObject = new Map<String, Map<String, String>>();
+    }
+
+    /** What can be copied on one object, for the running user. */
+    public class ObjInfo {
+        public String name;
+        public Schema.SObjectType token;
+        public Schema.DescribeSObjectResult d;
+        public String nameField;
+        public Boolean hasPersonAccounts = false;
+        public List<String> copyFields = new List<String>();
+        public List<String> autoCleared = new List<String>();
+        public List<String> noAccess = new List<String>();
+        /** lower-case field name -> describe, for every field this user may set on create */
+        public Map<String, Schema.DescribeFieldResult> settable = new Map<String, Schema.DescribeFieldResult>();
+    }
+
+    /** Key for field rules written without an object: they apply to the record itself only. */
+    public static final String ROOT = '@root';
+
+    // ---------------------------------------------------------------------------------------
+    // Schema facts
+    // ---------------------------------------------------------------------------------------
+
+    private static final Set<String> AUDIT_FIELDS = new Set<String>{
+        'id', 'createddate', 'createdbyid', 'lastmodifieddate', 'lastmodifiedbyid', 'systemmodstamp',
+        'isdeleted', 'lastactivitydate', 'lastvieweddate', 'lastreferenceddate', 'masterrecordid'
+    };
+
+    /** Never copied: bookkeeping the platform writes itself. */
+    private static final List<String> NEVER_SUFFIXES = new List<String>{
+        'feed', 'history', 'share', 'changeevent', '__tag', '__votestat', '__viewstat',
+        '__datacategoryselection', '__kav', '__ka'
+    };
+    private static final Set<String> NEVER_OBJECTS = new Set<String>{
+        'entitysubscription', 'processinstance', 'processinstancehistory', 'topicassignment',
+        'networkactivityaudit', 'collaborationgrouprecord', 'recordaction', 'recordactionhistory',
+        'userrecordaccess', 'duplicaterecorditem', 'contentdistribution', 'flowrecordrelation',
+        'emailmessagerelation', 'activityhistory', 'openactivity', 'lookedupfromactivity',
+        'combinedattachment', 'attachedcontentdocument', 'attachedcontentnote', 'noteandattachment',
+        'contentversion', 'feedcomment', 'feeditem', 'contentdocument', 'recordalert',
+        'networkuserhistoryrecent', 'aiinsightvalue', 'airecordinsight', 'outgoingemail',
+        'outgoingemailrelation', 'flowinterviewlog', 'flowexecutioneventmetric'
+    };
+
+    /** Copied only when the plan asks for them, even where the schema says "cannot exist alone". */
+    private static final Set<String> OPT_IN_OBJECTS = new Set<String>{
+        'contentdocumentlink', 'attachment', 'note', 'accountcontactrelation', 'accountteammember',
+        'opportunityteammember', 'caseteammember', 'task', 'event', 'emailmessage'
+    };
+
+    /** Extra row filters a few standard objects need to be insertable at all. */
+    private static String quirkFilter(String objectName, ObjInfo info) {
+        String o = objectName.toLowerCase();
+        if (o == 'contact' && info.hasPersonAccounts) { return 'IsPersonAccount = false'; }
+        if (o == 'accountcontactrelation') { return 'IsDirect = false'; }
+        if (o == 'task' || o == 'event') { return 'IsRecurrence = false'; }
+        return null;
+    }
+
+    /** Objects Salesforce only lets you create in a draft status, whatever the source has. */
+    public static Boolean startsAsDraft(String objectName) {
+        return objectName.equalsIgnoreCase('Contract') || objectName.equalsIgnoreCase('Order');
+    }
+
+    /** True when Salesforce fills the field by itself if a new record does not mention it. */
+    public static Boolean hasDefault(Schema.DescribeFieldResult fd) {
+        if (fd.isDefaultedOnCreate()) { return true; }
+        if (fd.getType() == Schema.DisplayType.PICKLIST) {
+            for (Schema.PicklistEntry pe : fd.getPicklistValues()) {
+                if (pe.isActive() && pe.isDefaultValue()) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /** Which records a plan covers, as a short hash. */
+    public static String fingerprint(Resolved r) {
+        List<Id> ids = new List<Id>(r.allSourceIds);
+        ids.sort();
+        return EncodingUtil.convertToHex(Crypto.generateDigest('SHA-256', Blob.valueOf(String.join(ids, ','))));
+    }
+
+    private static Boolean isNever(String objectName) {
+        String o = objectName.toLowerCase();
+        if (NEVER_OBJECTS.contains(o)) { return true; }
+        for (String s : NEVER_SUFFIXES) {
+            if (o.endsWith(s)) { return true; }
+        }
+        return false;
+    }
+
+    private static Map<String, ObjInfo> infoCache = new Map<String, ObjInfo>();
+
+    public static ObjInfo info(String objectName) {
+        return infoCache.get(objectName.toLowerCase());
+    }
+
+    public static ObjInfo info(Schema.SObjectType token) {
+        Schema.DescribeSObjectResult d = token.getDescribe();
+        String key = d.getName().toLowerCase();
+        ObjInfo i = infoCache.get(key);
+        if (i != null) { return i; }
+        i = new ObjInfo();
+        i.name = d.getName();
+        i.token = token;
+        i.d = d;
+        Map<String, Schema.SObjectField> fieldMap = d.fields.getMap();
+        i.hasPersonAccounts = fieldMap.containsKey('ispersonaccount');
+        for (Schema.SObjectField f : fieldMap.values()) {
+            Schema.DescribeFieldResult fd = f.getDescribe();
+            String n = fd.getName();
+            String lower = n.toLowerCase();
+            if (fd.isNameField() && fd.isAccessible()) { i.nameField = n; }
+            if (AUDIT_FIELDS.contains(lower)) { continue; }
+            Schema.DisplayType t = fd.getType();
+            if (t == Schema.DisplayType.ADDRESS || t == Schema.DisplayType.LOCATION) { continue; }
+            if (fd.isCalculated() || fd.isAutoNumber()) { continue; }
+            // Only custom fields are reported: a standard field that is not readable is usually a
+            // feature that is switched off, not a permission the user is missing.
+            if (!fd.isAccessible()) { if (fd.isCustom()) { i.noAccess.add(n); } continue; }
+            if (!fd.isCreateable()) {
+                // Read-only for this user. Of the standard fields only lost links are worth a line
+                // (Case.AccountId); most others are filled in by Salesforce for everyone.
+                if (fd.isCustom() || (t == Schema.DisplayType.REFERENCE && fd.isPermissionable() &&
+                    !lower.endsWith('byid') && !lower.startsWith('root'))) { i.noAccess.add(n); }
+                continue;
+            }
+            i.settable.put(lower, fd);
+            if (fd.isUnique() || fd.isExternalId()) { i.autoCleared.add(n); continue; }
+            i.copyFields.add(n);
+        }
+        infoCache.put(key, i);
+        return i;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Resolve
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * @param withAvailable true for a preview: also report children that exist but are not included.
+     */
+    public static Resolved resolve(Request req, Boolean withAvailable) {
+        Resolved r = new Resolved();
+        r.request = req;
+        Integer maxDepth = req.maxDepth == null ? 0 : req.maxDepth;
+        Integer maxRecords = req.maxRecords == null ? 0 : req.maxRecords;
+        r.copies = (req.copies == null || req.copies < 1) ? 1 : req.copies;
+
+        // ---- the source record --------------------------------------------------------------
+        r.sourceId = findId(req.sourceRecord);
+        if (r.sourceId == null) {
+            r.errors.add('No record Id found in "' + req.sourceRecord + '". Give the 15 or 18 character Id of the record to clone, or its Lightning URL.');
+            return r;
+        }
+        ObjInfo rootInfo = info(r.sourceId.getSObjectType());
+        r.rootObject = rootInfo.name;
+        if (!isAllowed(req.allowedObjects, r.rootObject)) {
+            r.errors.add(r.rootObject + ' is not on the list of objects that may be deep cloned (' + req.allowedObjects + '). An admin adds objects to that list in the agent.');
+            return r;
+        }
+        if (!rootInfo.d.isAccessible() || !rootInfo.d.isCreateable()) {
+            r.errors.add('You do not have permission to read and create ' + r.rootObject + ' records.');
+            return r;
+        }
+        List<SObject> rootRows = Database.queryWithBinds(
+            'SELECT Id' + (rootInfo.nameField != null ? ', ' + rootInfo.nameField : '') +
+            ' FROM ' + r.rootObject + ' WHERE Id = :recordId',
+            new Map<String, Object>{ 'recordId' => r.sourceId }, AccessLevel.USER_MODE);
+        if (rootRows.isEmpty()) {
+            r.errors.add('Record ' + r.sourceId + ' was not found, or you do not have access to it.');
+            return r;
+        }
+        r.rootName = rootInfo.nameField == null ? null : String.valueOf(rootRows[0].get(rootInfo.nameField));
+
+        // ---- optional: clone the children into an existing record ---------------------------
+        if (String.isNotBlank(req.targetParent)) {
+            r.targetParentId = findId(req.targetParent);
+            if (r.targetParentId == null) {
+                r.errors.add('No record Id found in targetParent "' + req.targetParent + '".');
+                return r;
+            }
+            if (r.targetParentId.getSObjectType() != r.sourceId.getSObjectType()) {
+                r.errors.add('targetParent must be a ' + r.rootObject + ' record, the same object as the source.');
+                return r;
+            }
+            if (r.targetParentId == r.sourceId) {
+                r.errors.add('targetParent is the source record itself. Leave targetParent empty to make a full copy.');
+                return r;
+            }
+            Integer found = Database.countQueryWithBinds(
+                'SELECT COUNT() FROM ' + r.rootObject + ' WHERE Id = :recordId',
+                new Map<String, Object>{ 'recordId' => r.targetParentId }, AccessLevel.USER_MODE);
+            if (found == 0) {
+                r.errors.add('Target record ' + r.targetParentId + ' was not found, or you do not have access to it.');
+                return r;
+            }
+        }
+
+        // ---- the plan's lists ---------------------------------------------------------------
+        Set<String> include = parseList(req.includeChildren);
+        Set<String> exclude = parseList(req.excludeChildren);
+        Boolean noDefaults = exclude.contains('all') || exclude.contains('*');
+        exclude.remove('all');
+        exclude.remove('*');
+        Map<String, String> filters = parsePairs(req.childFilters, 'childFilters', r.errors);
+        for (String p : include) {
+            if (exclude.contains(p)) { r.errors.add('"' + show(p) + '" is in both includeChildren and excludeChildren. Keep it in one of them.'); }
+        }
+        Set<String> knownPaths = new Set<String>();
+        Set<String> usedPaths = new Set<String>();
+        Set<String> wantedPaths = new Set<String>();
+        Set<String> rootRels = new Set<String>();
+        Map<Node, List<Schema.ChildRelationship>> leftOut = new Map<Node, List<Schema.ChildRelationship>>();
+        // Leaving out one path leaves out that kind of record: the same contact roles hang under the
+        // contacts and under the opportunities, and must not come back through the other path.
+        Set<String> unwantedObjects = new Set<String>();
+        for (String p : exclude) {
+            Schema.SObjectType t = objectAt(rootInfo.token, p);
+            if (t != null) { unwantedObjects.add(t.getDescribe().getName()); }
+        }
+        Integer queriesBefore = Limits.getQueries();
+        Boolean tooWide = false;
+
+        // ---- walk the tree, level by level --------------------------------------------------
+        Node root = new Node();
+        root.objectName = r.rootObject;
+        root.sourceIds.add(r.sourceId);
+        r.nodes.add(root);
+        r.allSourceIds.add(r.sourceId);
+        r.total = r.targetParentId == null ? 1 : 0;
+        Boolean overCap = r.total * r.copies > maxRecords;
+
+        for (Integer n = 0; n < r.nodes.size() && !overCap && !tooWide; n++) {
+            Node parent = r.nodes[n];
+            if (parent.depth >= maxDepth || parent.sourceIds.isEmpty()) { continue; }
+            ObjInfo parentInfo = info(parent.objectName);
+            List<Schema.ChildRelationship> toCopy = new List<Schema.ChildRelationship>();
+            List<Schema.ChildRelationship> defaults = new List<Schema.ChildRelationship>();
+            List<Schema.ChildRelationship> notIncluded = new List<Schema.ChildRelationship>();
+            Set<String> askedRels = new Set<String>();
+            Set<String> relSeen = new Set<String>();
+
+            // ---- sort this object's child relationships: asked for, default, or not included ----
+            for (Schema.ChildRelationship cr : parentInfo.d.getChildRelationships()) {
+                String rel = cr.getRelationshipName();
+                if (rel == null || cr.isDeprecatedAndHidden() || relSeen.contains(rel.toLowerCase())) { continue; }
+                relSeen.add(rel.toLowerCase());
+                Schema.DescribeSObjectResult cd = cr.getChildSObject().getDescribe();
+                String childName = cd.getName();
+                if (isNever(childName)) { continue; }
+                String path = parent.path == '' ? rel : parent.path + '.' + rel;
+                String key = path.toLowerCase();
+                knownPaths.add(path);
+                if (parent.depth == 0) { rootRels.add(key); }
+                // A nested relationship may be named alone (OpportunityContactRoles): it then means
+                // that relationship at any level, unless the record itself has one of that name.
+                String bare = rel.toLowerCase();
+                if (parent.depth > 0 && !rootRels.contains(bare)) {
+                    if (include.contains(bare)) { include.add(key); usedPaths.add(bare); }
+                    if (exclude.contains(bare)) { exclude.add(key); usedPaths.add(bare); }
+                    if (filters.containsKey(bare) && !filters.containsKey(key)) {
+                        filters.put(key, filters.get(bare));
+                        usedPaths.add('filter:' + bare);
+                    }
+                }
+
+                Schema.DescribeFieldResult fd = cr.getField().getDescribe();
+                // A true detail: required parent, deleted with it, and the field points at this
+                // one object only (a field that can point at many objects is bookkeeping or activity).
+                Boolean isDefault = cr.isCascadeDelete() && !fd.isNillable() && fd.getReferenceTo().size() == 1 &&
+                    !OPT_IN_OBJECTS.contains(childName.toLowerCase()) && !unwantedObjects.contains(childName);
+                Boolean asked = include.contains(key);
+                Boolean wanted = (asked || (isDefault && !noDefaults)) && !exclude.contains(key);
+                if (asked || exclude.contains(key)) { usedPaths.add(key); }
+                Boolean canCopy = cd.isAccessible() && cd.isQueryable() && cd.isCreateable() && fd.isCreateable();
+
+                if (!wanted) {
+                    if (canCopy) { notIncluded.add(cr); }
+                    continue;
+                }
+                if (!canCopy) {
+                    if (asked) {
+                        r.errors.add(show(path) + ' (' + childName + ') cannot be copied: ' + (cd.isCreateable() && cd.isAccessible() && !fd.isCreateable() ?
+                            'you are not allowed to set ' + childName + ' > ' + fd.getName() + ', which links it to its parent.' :
+                            'the object cannot be created, or you do not have access to it.'));
+                    } else if (cd.isCustom()) {
+                        r.warnings.add(show(path) + ' (' + childName + ') is left out: you do not have access to create these records.');
+                    }
+                    continue;
+                }
+                toCopy.add(cr);
+                wantedPaths.add(key);
+                if (asked) { askedRels.add(rel); } else { defaults.add(cr); }
+            }
+
+            // ---- most default relationships are empty: find the ones with records in one query ----
+            Map<String, Integer> defaultCounts = new Map<String, Integer>();
+            Set<String> unknown = new Set<String>();
+            Map<String, Object> allParents = new Map<String, Object>{ 'ids' => parent.sourceIds };
+            for (Integer i = 0; i < defaults.size(); i += 20) {
+                List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
+                for (Integer j = i; j < defaults.size() && j < i + 20; j++) { batch.add(defaults[j]); }
+                countChildren(parent.objectName, batch, allParents, 1, defaultCounts, unknown, 70);
+            }
+
+            // ---- read the Ids of what will be copied ----------------------------------------
+            for (Schema.ChildRelationship cr : toCopy) {
+                String rel = cr.getRelationshipName();
+                Boolean asked = askedRels.contains(rel);
+                String path = parent.path == '' ? rel : parent.path + '.' + rel;
+                String key = path.toLowerCase();
+                if (!asked && !defaultCounts.containsKey(rel) && !unknown.contains(rel)) {
+                    r.emptyPaths.add(key);
+                    continue;
+                }
+                if (Limits.getQueries() >= 85) { tooWide = true; break; }
+                String childName = cr.getChildSObject().getDescribe().getName();
+
+                ObjInfo childInfo = info(cr.getChildSObject());
+                Node child = new Node();
+                child.path = path;
+                child.objectName = childName;
+                child.parentField = cr.getField().getDescribe().getName();
+                child.depth = parent.depth + 1;
+                child.byDefault = !asked;
+                child.filter = filters.get(key);
+                if (filters.containsKey(key)) { usedPaths.add('filter:' + key); }
+
+                String q = 'SELECT Id FROM ' + childName + ' WHERE ' + child.parentField + ' IN :ids';
+                String quirk = quirkFilter(childName, childInfo);
+                if (quirk != null) { q += ' AND ' + quirk; }
+                if (child.filter != null) { q += ' AND (' + child.filter + ')'; }
+                q += ' ORDER BY Id LIMIT ' + (maxRecords + 1);
+                List<SObject> rows;
+                try {
+                    rows = Database.queryWithBinds(q, allParents, AccessLevel.USER_MODE);
+                } catch (Exception e) {
+                    if (child.filter != null) {
+                        r.errors.add('The filter for ' + show(path) + ' is not valid: ' + e.getMessage());
+                    } else if (asked) {
+                        r.errors.add(show(path) + ' could not be read: ' + e.getMessage());
+                    }
+                    continue;
+                }
+                if (rows.size() > maxRecords) { overCap = true; }
+                for (SObject row : rows) {
+                    // A record reachable by two paths is copied once, on the first path.
+                    if (r.allSourceIds.contains(row.Id)) { continue; }
+                    r.allSourceIds.add(row.Id);
+                    child.sourceIds.add(row.Id);
+                }
+                if (child.sourceIds.isEmpty()) { r.emptyPaths.add(key); }
+                if (child.sourceIds.isEmpty() && !asked) { continue; }
+                r.total += child.sourceIds.size();
+                r.nodes.add(child);
+                if (r.total * r.copies > maxRecords) { overCap = true; }
+                if (overCap) { break; }
+            }
+            leftOut.put(parent, notIncluded);
+        }
+        r.walkQueries = Limits.getQueries() - queriesBefore;
+
+        // The run repeats this walk, then reads each level once. Keep a margin for automation.
+        if (tooWide || r.walkQueries + r.nodes.size() > 75) {
+            r.errors.add('This plan covers too many different related lists for one clone (Salesforce allows 100 queries in one run). Leave some out with excludeChildren, or clone in two steps with targetParent.');
+        }
+
+        if (overCap) {
+            r.errors.add('This tree is larger than the limit of ' + maxRecords + ' records for one clone' +
+                (r.copies > 1 ? ' (' + r.copies + ' copies)' : '') +
+                '. Narrow it with excludeChildren or childFilters, or ask an admin to raise the limit.');
+        }
+
+        // ---- every name the plan used must exist --------------------------------------------
+        if (!overCap && !tooWide) {
+            for (String p : include) {
+                if (!usedPaths.contains(p)) { explainUnused(r, 'includeChildren', p, knownPaths, wantedPaths, maxDepth); }
+            }
+            for (String p : exclude) {
+                // Leaving out something that is not copied anyway is harmless, a wrong name is not.
+                if (usedPaths.contains(p) || objectAt(rootInfo.token, p) != null) { continue; }
+                String problem = unknownPath('excludeChildren', p, knownPaths);
+                if (problem.contains('Did you mean')) {
+                    r.errors.add(problem);
+                } else {
+                    r.warnings.add('"' + show(p) + '" was to be left out, but nothing in this plan has that name.');
+                }
+            }
+            for (String p : filters.keySet()) {
+                if (usedPaths.contains('filter:' + p) || r.emptyPaths.contains(p) || include.contains(p)) { continue; }
+                r.errors.add('childFilters names "' + show(p) + '", which is not one of the child paths being copied.');
+            }
+        }
+
+        resolveFieldRules(r);
+
+        if (withAvailable && !overCap && !tooWide) {
+            warnAboutOutsideParents(r);
+            for (Node n : r.nodes) {
+                if (leftOut.containsKey(n)) { scanAvailable(r, n, leftOut.get(n)); }
+            }
+        }
+        return r;
+    }
+
+    /** An included path that was never reached: wrong name, too deep, parent left out, or simply empty. */
+    private static void explainUnused(Resolved r, String inputName, String path, Set<String> knownPaths,
+                                      Set<String> wantedPaths, Integer maxDepth) {
+        if (objectAt(info(r.rootObject).token, path) == null) {
+            r.errors.add(unknownPath(inputName, path, knownPaths));
+            return;
+        }
+        List<String> parts = path.split('\\.');
+        if (parts.size() > maxDepth) {
+            r.errors.add('"' + show(path) + '" is ' + parts.size() + ' levels below the record. One clone copies at most ' + maxDepth + ' levels.');
+            return;
+        }
+        String above = '';
+        for (Integer i = 0; i < parts.size() - 1; i++) {
+            above += (above == '' ? '' : '.') + parts[i];
+            if (r.emptyPaths.contains(above)) {
+                r.warnings.add('"' + show(path) + '" has nothing to copy, because "' + show(above) + '" has no records here.');
+                return;
+            }
+            if (!wantedPaths.contains(above)) {
+                r.errors.add(inputName + ' names "' + show(path) + '", but its parent path "' + show(above) +
+                    '" is not being copied. Add "' + show(above) + '" to includeChildren as well.');
+                return;
+            }
+        }
+    }
+
+    /** True when records of this object are deleted together with the record this field points at. */
+    private static Boolean isDetailOf(Schema.DescribeFieldResult fd, Schema.SObjectType child) {
+        if (fd.getReferenceTo().size() != 1) { return false; }
+        for (Schema.ChildRelationship cr : fd.getReferenceTo()[0].getDescribe().getChildRelationships()) {
+            if (cr.getChildSObject() == child && cr.isCascadeDelete() && cr.getField() == fd.getSobjectField()) { return true; }
+        }
+        return false;
+    }
+
+    /** The object a chain of child relationship names leads to. Null when there is no such chain. */
+    private static Schema.SObjectType objectAt(Schema.SObjectType root, String path) {
+        Schema.SObjectType current = root;
+        for (String part : path.split('\\.')) {
+            Schema.SObjectType next;
+            for (Schema.ChildRelationship cr : current.getDescribe().getChildRelationships()) {
+                if (cr.getRelationshipName() != null && cr.getRelationshipName().equalsIgnoreCase(part)) {
+                    next = cr.getChildSObject();
+                    break;
+                }
+            }
+            if (next == null) { return null; }
+            current = next;
+        }
+        return current;
+    }
+
+    /**
+     * A junction child also belongs to a second parent. When that parent is not in the tree, the
+     * copy is attached to the EXISTING record, which then shows one more related record.
+     */
+    private static void warnAboutOutsideParents(Resolved r) {
+        for (Node n : r.nodes) {
+            if (n.depth == 0 || n.sourceIds.isEmpty() || Limits.getQueries() > 80) { continue; }
+            ObjInfo i = info(n.objectName);
+            List<String> others = new List<String>();
+            for (String f : i.copyFields) {
+                Schema.DescribeFieldResult fd = i.settable.get(f.toLowerCase());
+                if (fd.getType() == Schema.DisplayType.REFERENCE && f != n.parentField && !fd.isNillable() &&
+                    isDetailOf(fd, i.token)) { others.add(f); }
+            }
+            if (others.isEmpty()) { continue; }
+            Map<String, Integer> counts = new Map<String, Integer>();
+            try {
+                for (SObject row : Database.queryWithBinds(
+                        'SELECT ' + String.join(others, ', ') + ' FROM ' + n.objectName + ' WHERE Id IN :ids',
+                        new Map<String, Object>{ 'ids' => n.sourceIds }, AccessLevel.USER_MODE)) {
+                    for (String f : others) {
+                        Id ref = (Id) row.get(f);
+                        if (ref == null || r.allSourceIds.contains(ref)) { continue; }
+                        String o = ref.getSObjectType().getDescribe().getName();
+                        counts.put(o, (counts.containsKey(o) ? counts.get(o) : 0) + 1);
+                    }
+                }
+            } catch (Exception e) {
+                continue;
+            }
+            for (String o : counts.keySet()) {
+                r.alsoLinked.add(show(n.path) + ': ' + (counts.get(o) * r.copies) + ' of the new records will also show up on existing ' + o + ' records.');
+            }
+        }
+    }
+
+    private static String unknownPath(String inputName, String path, Set<String> knownPaths) {
+        List<String> near = new List<String>();
+        String last = path.substringAfterLast('.');
+        if (String.isBlank(last)) { last = path; }
+        last = last.removeEnd('__r').removeEnd('s');
+        for (String k : knownPaths) {
+            if (k.toLowerCase().contains(last)) { near.add(k); }
+            if (near.size() == 12) { break; }
+        }
+        return inputName + ' names "' + show(path) + '", which is not a child relationship path of the records being copied' +
+            (near.isEmpty() ? '. Use the exact paths the preview lists.' : '. Did you mean: ' + show(String.join(near, ', ')) + '?');
+    }
+
+    /** Children that exist but are not part of the plan, so the agent can offer them. */
+    private static void scanAvailable(Resolved r, Node parent, List<Schema.ChildRelationship> rels) {
+        if (rels.isEmpty()) { return; }
+        Boolean isRoot = parent.depth == 0;
+        Integer cap = isRoot ? 60 : 20;
+        // Custom objects first: they are the ones a user is most likely to mean.
+        List<Schema.ChildRelationship> ordered = new List<Schema.ChildRelationship>();
+        for (Schema.ChildRelationship cr : rels) {
+            if (cr.getChildSObject().getDescribe().isCustom()) { ordered.add(cr); }
+        }
+        for (Schema.ChildRelationship cr : rels) {
+            if (!cr.getChildSObject().getDescribe().isCustom()) { ordered.add(cr); }
+        }
+        List<Id> sample = new List<Id>();
+        for (Id i : parent.sourceIds) {
+            sample.add(i);
+            if (sample.size() == 20) { break; }
+        }
+        Map<String, Object> binds = new Map<String, Object>{ 'ids' => sample };
+        Integer perParent = isRoot ? 101 : 1;
+
+        for (Integer i = 0; i < ordered.size() && i < cap; i += 20) {
+            List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
+            for (Integer j = i; j < ordered.size() && j < i + 20 && j < cap; j++) { batch.add(ordered[j]); }
+            Map<String, Integer> counts = new Map<String, Integer>();
+            countChildren(parent.objectName, batch, binds, perParent, counts, new Set<String>(), 50);
+            for (Schema.ChildRelationship cr : batch) {
+                Integer c = counts.get(cr.getRelationshipName());
+                if (c == null) { continue; }
+                String path = parent.path == '' ? cr.getRelationshipName() : parent.path + '.' + cr.getRelationshipName();
+                String howMany = !isRoot ? 'has records' : (c > 100 ? 'more than 100 records' : c + (c == 1 ? ' record' : ' records'));
+                r.available.add(show(path) + ' (' + cr.getChildSObject().getDescribe().getName() + '): ' + howMany);
+            }
+        }
+    }
+
+    /**
+     * One query with a subquery per relationship, to learn which relationships have records.
+     * A relationship that cannot be used in a subquery fails the whole query, so on failure the
+     * batch is halved until the bad one is alone. Relationships that could not be checked (bad
+     * alone, or the query budget is used up) go to unknown.
+     */
+    private static void countChildren(String parentObject, List<Schema.ChildRelationship> batch,
+                                      Map<String, Object> binds, Integer perParent,
+                                      Map<String, Integer> counts, Set<String> unknown, Integer queryBudget) {
+        if (batch.isEmpty()) { return; }
+        // Each subquery also counts against a second limit (300 in one transaction).
+        if (Limits.getQueries() >= queryBudget ||
+            Limits.getAggregateQueries() + batch.size() > Limits.getLimitAggregateQueries() - 5) {
+            for (Schema.ChildRelationship cr : batch) { unknown.add(cr.getRelationshipName()); }
+            return;
+        }
+        try {
+            String q = 'SELECT Id';
+            for (Schema.ChildRelationship cr : batch) {
+                q += ', (SELECT Id FROM ' + cr.getRelationshipName() + ' LIMIT ' + perParent + ')';
+            }
+            q += ' FROM ' + parentObject + ' WHERE Id IN :ids';
+            Map<String, Integer> found = new Map<String, Integer>();
+            for (SObject row : Database.queryWithBinds(q, binds, AccessLevel.USER_MODE)) {
+                for (Schema.ChildRelationship cr : batch) {
+                    String rel = cr.getRelationshipName();
+                    List<SObject> kids = row.getSObjects(rel);
+                    if (kids != null && !kids.isEmpty()) {
+                        found.put(rel, (found.containsKey(rel) ? found.get(rel) : 0) + kids.size());
+                    }
+                }
+            }
+            counts.putAll(found);
+        } catch (Exception e) {
+            if (batch.size() == 1) {
+                unknown.add(batch[0].getRelationshipName());
+                return;
+            }
+            Integer half = batch.size() / 2;
+            List<Schema.ChildRelationship> first = new List<Schema.ChildRelationship>();
+            List<Schema.ChildRelationship> second = new List<Schema.ChildRelationship>();
+            for (Integer i = 0; i < batch.size(); i++) {
+                if (i < half) { first.add(batch[i]); } else { second.add(batch[i]); }
+            }
+            countChildren(parentObject, first, binds, perParent, counts, unknown, queryBudget);
+            countChildren(parentObject, second, binds, perParent, counts, unknown, queryBudget);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Field rules: clearFields and setFields
+    // ---------------------------------------------------------------------------------------
+
+    private static void resolveFieldRules(Resolved r) {
+        Set<String> objectsInTree = new Set<String>();
+        for (Node n : r.nodes) {
+            if (n.depth == 0 && r.targetParentId != null) { continue; }
+            objectsInTree.add(n.objectName.toLowerCase());
+        }
+
+        for (String item : parseList(r.request.clearFields)) {
+            String obj = item.contains('.') ? item.substringBefore('.') : ROOT;
+            String fld = item.contains('.') ? item.substringAfter('.') : item;
+            Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'clearFields', obj, fld);
+            if (fd == null) { continue; }
+            if (!fd.isNillable() && !hasDefault(fd)) {
+                r.errors.add('clearFields: ' + ruleName(r, obj, fd) + ' is required, so it cannot be left out. Give it a value with setFields.');
+                continue;
+            }
+            if (!r.clearByObject.containsKey(obj)) { r.clearByObject.put(obj, new Set<String>()); }
+            r.clearByObject.get(obj).add(fld);
+        }
+
+        Map<String, String> sets = parsePairs(r.request.setFields, 'setFields', r.errors);
+        for (String item : sets.keySet()) {
+            String obj = item.contains('.') ? item.substringBefore('.') : ROOT;
+            String fld = item.contains('.') ? item.substringAfter('.') : item;
+            Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'setFields', obj, fld);
+            if (fd == null) { continue; }
+            String raw = sets.get(item);
+            String problem = valueProblem(fd, raw);
+            if (problem != null) {
+                r.errors.add('setFields: "' + raw.abbreviate(80) + '" cannot be used for ' + ruleName(r, obj, fd) + ' (' + fd.getType() + '): ' + problem);
+                continue;
+            }
+            if (!r.setByObject.containsKey(obj)) { r.setByObject.put(obj, new Map<String, String>()); }
+            r.setByObject.get(obj).put(fld, raw);
+        }
+    }
+
+    /** Why a value cannot work for a field, as far as the schema can tell. Null when it looks fine. */
+    private static String valueProblem(Schema.DescribeFieldResult fd, String raw) {
+        String v = unquote(raw);
+        if (isNullWord(raw)) {
+            return fd.isNillable() ? null : 'the field is required and cannot be empty';
+        }
+        Object value;
+        try {
+            value = convert(fd, raw, null);
+        } catch (Exception e) {
+            return e.getMessage();
+        }
+        if (v.contains('{value}')) {
+            return fd.getSoapType() == Schema.SoapType.STRING ? null : '{value} only works in text fields';
+        }
+        if (fd.getSoapType() == Schema.SoapType.STRING && fd.getLength() > 0 && v.length() > fd.getLength()) {
+            return 'it has ' + v.length() + ' characters and the field holds ' + fd.getLength();
+        }
+        if (fd.getType() == Schema.DisplayType.REFERENCE && !fd.getReferenceTo().contains(((Id) value).getSObjectType())) {
+            return 'the Id belongs to another object';
+        }
+        if (fd.getType() == Schema.DisplayType.PICKLIST && fd.isRestrictedPicklist()) {
+            List<String> active = new List<String>();
+            for (Schema.PicklistEntry pe : fd.getPicklistValues()) {
+                if (!pe.isActive()) { continue; }
+                if (pe.getValue().equalsIgnoreCase(v)) { return null; }
+                active.add(pe.getValue());
+            }
+            return 'it is not an active value. Active values: ' + String.join(active, ', ');
+        }
+        return null;
+    }
+
+    private static String ruleName(Resolved r, String obj, Schema.DescribeFieldResult fd) {
+        return (obj == ROOT ? 'the record itself' : info(obj).name) + ' > ' + fd.getName();
+    }
+
+    private static Schema.DescribeFieldResult fieldFor(Resolved r, Set<String> objectsInTree, String inputName, String obj, String fld) {
+        if (obj == ROOT && r.targetParentId != null) {
+            r.errors.add(inputName + ' changes "' + fld + '" on the source record itself, but with targetParent that record is not copied. Write Object.Field to change the children.');
+            return null;
+        }
+        if (obj != ROOT && !objectsInTree.contains(obj)) {
+            r.errors.add(inputName + ' names object "' + obj + '", which is not part of this clone. Objects in this clone: ' + objectNames(r) + '.');
+            return null;
+        }
+        ObjInfo i = info(obj == ROOT ? r.rootObject : obj);
+        Schema.DescribeFieldResult fd = i.settable.get(fld);
+        if (fd == null) {
+            r.errors.add(inputName + ' names ' + i.name + ' > ' + fld + ', which does not exist or cannot be set when a record is created (formula, auto-number, system or read-only field).');
+            return null;
+        }
+        if (obj != ROOT) {
+            Boolean alwaysParent = true;
+            for (Node n : r.nodes) {
+                if (n.objectName.equalsIgnoreCase(obj) && n.parentField != fd.getName()) { alwaysParent = false; }
+            }
+            if (alwaysParent) {
+                r.errors.add(inputName + ' names ' + i.name + ' > ' + fd.getName() + ', which links the copy to its new parent. The clone sets it. To copy children into another record, use targetParent.');
+                return null;
+            }
+        }
+        return fd;
+    }
+
+    private static String objectNames(Resolved r) {
+        Set<String> names = new Set<String>();
+        for (Node n : r.nodes) {
+            if (n.depth > 0 || r.targetParentId == null) { names.add(n.objectName); }
+        }
+        return String.join(new List<String>(names), ', ');
+    }
+
+    private static Boolean isNullWord(String raw) {
+        String v = unquote(raw);
+        return String.isBlank(v) || v.equalsIgnoreCase('null');
+    }
+
+    /** Also turns [value] into {value}: a Coworker skill cannot carry curly braces in its text. */
+    private static String unquote(String raw) {
+        String v = raw == null ? '' : raw.trim().replace('[value]', '{value}');
+        if (v.length() >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith('\'') && v.endsWith('\'')))) {
+            v = v.substring(1, v.length() - 1);
+        }
+        return v;
+    }
+
+    /**
+     * Turns the text of a setFields value into a field value.
+     *   {value}   is replaced by the source record's value (text fields), e.g. "{value} (Copy)";
+     *             [value] means the same
+     *   +30d -7d  on a date or date/time field moves the source value by that many days
+     *   today     on a date field
+     *   null      empties the field
+     */
+    public static Object convert(Schema.DescribeFieldResult fd, String raw, Object sourceValue) {
+        String v = unquote(raw);
+        if (String.isBlank(v) || v.equalsIgnoreCase('null')) { return null; }
+        Schema.SoapType st = fd.getSoapType();
+
+        if (Pattern.matches('[+-]\\d+d', v.toLowerCase())) {
+            Integer days = Integer.valueOf(v.toLowerCase().removeEnd('d').removeStart('+'));
+            if (st == Schema.SoapType.DATE) { return sourceValue == null ? null : ((Date) sourceValue).addDays(days); }
+            if (st == Schema.SoapType.DATETIME) { return sourceValue == null ? null : ((Datetime) sourceValue).addDays(days); }
+            throw new PlanException('a shift like ' + v + ' only works on date and date/time fields');
+        }
+        if (v.contains('{value}')) {
+            // Shorten the source text, not the addition, so "(Copy)" survives a long name.
+            String source = sourceValue == null ? '' : String.valueOf(sourceValue);
+            if (st == Schema.SoapType.STRING && fd.getLength() > 0) {
+                source = source.left(Math.max(0, fd.getLength() - v.replace('{value}', '').length()));
+            }
+            v = v.replace('{value}', source);
+            if (st == Schema.SoapType.STRING && fd.getLength() > 0) { v = v.left(fd.getLength()); }
+        }
+        if (st == Schema.SoapType.STRING) { return v; }
+        if (st == Schema.SoapType.ID) { return Id.valueOf(v); }
+        if (st == Schema.SoapType.BOOLEAN) {
+            if (v.equalsIgnoreCase('true') || v.equalsIgnoreCase('false')) { return v.equalsIgnoreCase('true'); }
+            throw new PlanException('use true or false');
+        }
+        if (st == Schema.SoapType.INTEGER) { return Integer.valueOf(v); }
+        if (st == Schema.SoapType.DOUBLE) { return Decimal.valueOf(v); }
+        if (st == Schema.SoapType.DATE) {
+            return v.equalsIgnoreCase('today') ? Date.today() : Date.valueOf(v);
+        }
+        if (st == Schema.SoapType.DATETIME) {
+            return (Datetime) JSON.deserialize('"' + v + '"', Datetime.class);
+        }
+        throw new PlanException('fields of this type cannot be set by the clone');
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Summary for the user
+    // ---------------------------------------------------------------------------------------
+
+    public static String summary(Resolved r) {
+        List<String> out = new List<String>();
+        out.add('Source: ' + r.rootObject + (r.rootName != null ? ' "' + r.rootName + '"' : '') + ' (' + r.sourceId + ')');
+        if (r.targetParentId != null) {
+            out.add('The source record itself is NOT copied. Its children are copied into the existing record ' + r.targetParentId + '.');
+        }
+        out.add('Records that will be created: ' + (r.total * r.copies) +
+            (r.copies > 1 ? ' (' + r.copies + ' copies of ' + r.total + ')' : ''));
+        for (Node n : r.nodes) {
+            if (n.depth == 0) {
+                if (r.targetParentId == null) { out.add('- ' + n.objectName + ': 1 (the record itself)'); }
+                continue;
+            }
+            out.add('- ' + show(n.path) + ' (' + n.objectName + '): ' + n.sourceIds.size() +
+                (n.byDefault ? ' [included by default: cannot exist without its parent]' : ' [requested]') +
+                (n.filter != null ? ' [filter: ' + n.filter + ']' : ''));
+        }
+
+        if (!r.available.isEmpty()) {
+            out.add('');
+            out.add('Related records that exist but are NOT included (name the path in includeChildren to copy them):');
+            for (String a : r.available) { out.add('- ' + a); }
+        }
+
+        List<String> fieldLines = new List<String>();
+        ruleLines(r, ROOT, info(r.rootObject), 'the record itself', fieldLines);
+        Map<String, Integer> perObject = new Map<String, Integer>();
+        for (Node n : r.nodes) {
+            if (n.depth == 0 && r.targetParentId != null) { continue; }
+            String key = n.objectName.toLowerCase();
+            perObject.put(key, (perObject.containsKey(key) ? perObject.get(key) : 0) + n.sourceIds.size());
+        }
+        for (String key : perObject.keySet()) {
+            ObjInfo i = info(key);
+            Integer c = perObject.get(key);
+            ruleLines(r, key, i, i.name + (c > 1 ? ' (all ' + c + ')' : ''), fieldLines);
+            Map<String, String> sets = r.setByObject.get(key);
+            if (startsAsDraft(i.name) && (sets == null || !sets.containsKey('status'))) {
+                fieldLines.add('- ' + i.name + ' > Status: copies start as a draft, because Salesforce does not allow creating an activated ' + i.d.getLabel().toLowerCase());
+            }
+            List<String> auto = new List<String>();
+            for (String f : i.autoCleared) {
+                if (sets == null || !sets.containsKey(f.toLowerCase())) { auto.add(f); }
+            }
+            if (!auto.isEmpty()) {
+                fieldLines.add('- ' + i.name + ': left empty automatically (unique or external ID): ' + shortList(auto));
+            }
+            if (!i.noAccess.isEmpty()) {
+                fieldLines.add('- ' + i.name + ': NOT copied because you cannot read or set them: ' + shortList(i.noAccess));
+            }
+        }
+        out.add('');
+        out.add('Fields: every other field you can set is copied as it is.');
+        out.addAll(fieldLines);
+
+        List<String> automation = automationLines(r);
+        if (!automation.isEmpty()) {
+            out.add('');
+            out.add('Automation that runs when these records are saved (it treats the copies as new, real records):');
+            out.addAll(automation);
+        }
+        if (!r.alsoLinked.isEmpty()) {
+            out.add('');
+            out.add('Also linked to existing records (normal for a copy; exclude the path if it is not wanted):');
+            for (String a : r.alsoLinked) { out.add('- ' + a); }
+        }
+        if (!r.warnings.isEmpty()) {
+            out.add('');
+            out.add('Warnings:');
+            for (String w : r.warnings) { out.add('- ' + w); }
+        }
+        return String.join(out, '\n');
+    }
+
+    private static void ruleLines(Resolved r, String key, ObjInfo i, String who, List<String> lines) {
+        Map<String, String> sets = r.setByObject.get(key);
+        if (sets != null) {
+            for (String f : sets.keySet()) {
+                lines.add('- ' + who + ' > ' + i.settable.get(f).getName() + ' is set to: ' + sets.get(f));
+            }
+        }
+        Set<String> clears = r.clearByObject.get(key);
+        if (clears != null) {
+            for (String f : clears) {
+                Schema.DescribeFieldResult fd = i.settable.get(f);
+                lines.add('- ' + who + ' > ' + fd.getName() + (hasDefault(fd) ?
+                    ' is not copied (requested); Salesforce gives it its default value' : ' is left empty (requested)'));
+            }
+        }
+    }
+
+    private static String shortList(List<String> names) {
+        if (names.size() <= 8) { return String.join(names, ', '); }
+        List<String> firstOnes = new List<String>();
+        for (Integer i = 0; i < 8; i++) { firstOnes.add(names[i]); }
+        return String.join(firstOnes, ', ') + ' and ' + (names.size() - 8) + ' more';
+    }
+
+    /** Active triggers and record-triggered flows per object in the plan. A fact, not a judgement. */
+    private static List<String> automationLines(Resolved r) {
+        List<String> lines = new List<String>();
+        try {
+            Set<String> names = new Set<String>();
+            for (Node n : r.nodes) {
+                if (!n.sourceIds.isEmpty() && !(n.depth == 0 && r.targetParentId != null)) { names.add(n.objectName); }
+            }
+            Map<String, String> nameByKey = new Map<String, String>();
+            for (String n : names) { nameByKey.put(n.toLowerCase(), n); }
+            for (EntityDefinition e : [SELECT DurableId, QualifiedApiName FROM EntityDefinition
+                                       WHERE QualifiedApiName IN :names WITH SYSTEM_MODE]) {
+                nameByKey.put(e.DurableId.toLowerCase(), e.QualifiedApiName);
+            }
+            Map<String, Integer> triggers = new Map<String, Integer>();
+            Map<String, Integer> flows = new Map<String, Integer>();
+            for (ApexTrigger t : [SELECT TableEnumOrId FROM ApexTrigger
+                                  WHERE Status = 'Active' AND TableEnumOrId IN :nameByKey.keySet() WITH SYSTEM_MODE]) {
+                String o = nameByKey.get(t.TableEnumOrId.toLowerCase());
+                if (o != null) { triggers.put(o, (triggers.containsKey(o) ? triggers.get(o) : 0) + 1); }
+            }
+            for (FlowDefinitionView f : [SELECT TriggerObjectOrEventId FROM FlowDefinitionView
+                                         WHERE IsActive = true AND TriggerType IN ('RecordAfterSave', 'RecordBeforeSave')
+                                         AND TriggerObjectOrEventId IN :nameByKey.keySet() WITH SYSTEM_MODE]) {
+                String o = nameByKey.get(f.TriggerObjectOrEventId.toLowerCase());
+                if (o != null) { flows.put(o, (flows.containsKey(o) ? flows.get(o) : 0) + 1); }
+            }
+            for (String o : names) {
+                Integer t = triggers.containsKey(o) ? triggers.get(o) : 0;
+                Integer f = flows.containsKey(o) ? flows.get(o) : 0;
+                if (t + f > 0) {
+                    lines.add('- ' + o + ': ' + t + (t == 1 ? ' Apex trigger, ' : ' Apex triggers, ') + f + (f == 1 ? ' record-triggered flow' : ' record-triggered flows'));
+                }
+            }
+        } catch (Exception e) {
+            lines.clear();
+        }
+        return lines;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Small parsers
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * How a path or Object.Field is written in text a person reads. The agent platform masks
+     * anything shaped like a web address in replies, and Account.Name or Contacts.Events are
+     * shaped like one, so text uses " > " instead of the dot. Inputs accept both.
+     */
+    public static String show(String dotted) {
+        return dotted == null ? '' : dotted.replace('.', ' > ');
+    }
+
+    private static String unshow(String text) {
+        return text == null ? null : text.replaceAll('\\s*>\\s*', '.');
+    }
+
+    /** First token that is a real record Id, so a pasted Lightning URL works too. */
+    public static Id findId(String text) {
+        if (String.isBlank(text)) { return null; }
+        for (String tok : text.split('[^a-zA-Z0-9]+')) {
+            if (tok.length() != 15 && tok.length() != 18) { continue; }
+            try {
+                Id candidate = Id.valueOf(tok);
+                if (candidate.getSObjectType() != null) { return candidate; }
+            } catch (Exception e) {
+                continue;
+            }
+        }
+        return null;
+    }
+
+    private static Boolean isAllowed(String allowedObjects, String objectName) {
+        if (String.isBlank(allowedObjects)) { return false; }
+        for (String a : allowedObjects.split(',')) {
+            if (a.trim() == '*' || a.trim().equalsIgnoreCase(objectName)) { return true; }
+        }
+        return false;
+    }
+
+    /** "A, B; C" -> lower-case set. The words default and none mean "nothing extra". */
+    private static Set<String> parseList(String text) {
+        Set<String> out = new Set<String>();
+        if (String.isBlank(text)) { return out; }
+        for (String s : text.split('[,;\\n]+')) {
+            String v = unshow(s.trim().toLowerCase());
+            if (v != '' && v != 'default' && v != 'none') { out.add(v); }
+        }
+        return out;
+    }
+
+    /**
+     * "Key=value; Key=value" -> map with lower-case keys. Values keep their case.
+     * A piece after a semicolon or line break that does not start like "Key=" belongs to the
+     * value before it, so text that contains a semicolon is not cut off.
+     */
+    private static Map<String, String> parsePairs(String text, String inputName, List<String> errors) {
+        Map<String, String> out = new Map<String, String>();
+        if (String.isBlank(text)) { return out; }
+        Pattern start = Pattern.compile('(?s)^\\s*(\\w+(?:\\s*[.>]\\s*\\w+)*)\\s*' + (inputName == 'childFilters' ? '[=:]' : '=') + '(.*)$');
+        String key;
+        for (String piece : text.split('(?<=[;\\n])')) {
+            Matcher m = start.matcher(piece);
+            if (m.matches()) {
+                key = unshow(m.group(1).toLowerCase());
+                if (out.containsKey(key)) { errors.add(inputName + ' names "' + show(key) + '" twice.'); }
+                out.put(key, m.group(2));
+            } else if (key != null) {
+                out.put(key, out.get(key) + piece);
+            } else if (String.isNotBlank(piece.replace(';', ''))) {
+                errors.add(inputName + ': "' + piece.trim() + '" is not a name=value pair.');
+            }
+        }
+        for (String k : out.keySet()) {
+            String v = out.get(k).trim();
+            while (v.endsWith(';')) { v = v.removeEnd(';').trim(); }
+            out.put(k, v);
+            if (v == '' && inputName == 'childFilters') { errors.add('childFilters: "' + show(k) + '" has no condition.'); }
+        }
+        return out;
+    }
+}

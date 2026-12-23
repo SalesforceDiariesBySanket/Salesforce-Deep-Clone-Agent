@@ -1,0 +1,145 @@
+# Agent Spec: Deep_Clone_Agent
+
+Status: BUILT and DEPLOYED. Version 4 published and active (2026-12-23). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
+Built and tested in one Developer Edition org.
+
+## Purpose & Scope
+
+An employee agent that copies one record together with its child and nested child records, in a controlled way: preview, confirm, run.
+
+- The model decides **what** to copy: which child relationships, which fields to change, which rows to leave out. It never copies data itself, and record values never pass through it.
+- Apex decides **how**: read the tree, copy field by field, re-point lookups, save all or nothing.
+
+Out of scope: editing or deleting records, undoing a clone, trees over the record limit, objects not on the allowed list.
+
+Reached two ways, both using the same two actions:
+
+1. Directly in the Agentforce panel.
+2. From the Coworker agent, through the skill `deep-clone-record` and `delegate_to_agent`.
+
+## Behavioral Intent
+
+1. **Preview first, always.** A preview copies nothing. It saves the plan as a draft `Clone_Job__c` and returns the engine's own reading of the request, so what the user confirms is what will run.
+2. **The run takes only a job number.** The plan cannot change between confirmation and run.
+3. **A job runs once.** The job row is locked during the run. A second call for the same job copies nothing and returns the first result. A failed job cannot be run again.
+4. **All or nothing.** Any save error rolls the whole clone back. The error names the object, the fields and, for a picklist field, its active values.
+5. **The agent repairs, the user decides.** After a failed run the agent proposes one specific plan change and asks. Two failed runs in a row end the attempt; a run that works resets the count.
+6. **Nothing silent.** A field change or an extra relationship is applied only when the user asked for it or agreed to it. The agent may suggest up to three changes that fit what the copy is for.
+7. **User-mode data access.** A user can only clone what they can read and create.
+
+## Subagent Map
+
+```mermaid
+flowchart TD
+    A[start_agent agent_router] -->|always, no model call| B[subagent deep_clone]
+    B -->|preview_clone| C[DeepClonePreview: draft job + summary]
+    C --> D{user confirms in a later turn?}
+    D -->|changes the plan| B
+    D -->|yes| E[run_clone: DeepCloneRun]
+    E -->|Done| F[report new record Id and counts]
+    E -->|Failed| G[explain, propose one change]
+    G -->|failed_runs < 2| B
+    G -->|failed_runs >= 2| H[stop: no more previews in this conversation]
+```
+
+## Variables
+
+| Variable | Type | Purpose |
+|---|---|---|
+| `job_number` | string | Job the last preview saved. |
+| `preview_ok` | boolean | True when the last preview saved a usable job. |
+| `previewed_this_turn` | boolean | The turn gate. Set by a preview, cleared in `after_reasoning`. |
+| `run_status` | string | Status of a run made in this turn: Done, Failed, TooSoon, Expired, Busy, NotFound. FailedCounted once counted. Emptied in `after_reasoning`, so it cannot colour the next answer. |
+| `failed_runs` | number | Failed runs in a row. Capped at 2, reset by a run that works. |
+
+## Actions & Backing Logic
+
+| Action | Target | Status |
+|---|---|---|
+| `preview_deep_clone` | `apex://DeepClonePreview` | EXISTS |
+| `run_deep_clone` | `apex://DeepCloneRun` | EXISTS |
+
+### preview_deep_clone
+
+Inputs the model fills: `sourceRecord` (Id or Lightning link), `includeChildren`, `excludeChildren`, `clearFields`, `setFields`, `childFilters`, `targetParent`, `copies`.
+
+Inputs that are literals in the agent script (Apex has no defaults of its own):
+
+| Input | Value | Meaning |
+|---|---|---|
+| `maxDepth` | 3 | Levels of children below the source record. |
+| `maxRecords` | 500 | Most records one clone may create. |
+| `allowedObjects` | Account, Opportunity, Case, Storefront__c, Menu__c, Marketing_Event__c | Objects whose records may be the top of a clone. Each one was tested. |
+
+Outputs: `ok`, `jobNumber`, `recordCount`, `summary`.
+
+Input formats:
+
+- Paths are child relationship names joined from the source record down: `Contacts`, `Menus__r.Menu_Items__r`. `Contacts > Events` is accepted too.
+- A nested relationship may be named alone (`OpportunityContactRoles`). It then means that relationship at any level, unless the source record itself has one of that name.
+- `excludeChildren = all` leaves out every default. Leaving out one path also leaves out the same kind of record on other default paths, unless that path was asked for: contact roles hang under the contacts and under the opportunities.
+- `setFields` is `name=value` pairs separated by semicolons. A field name alone (`Name=...`) changes only the record itself; `Object.Field=...` changes every copied record of that object. `clearFields` follows the same rule. A value may contain semicolons. `{value}` or `[value]` stands for the source value. `+30d` or `-7d` moves a date. `today` and `null` are allowed.
+- `childFilters` is `path=condition` pairs separated by semicolons. The condition is a SOQL WHERE condition on the child object.
+- `targetParent` copies the children into an existing record of the same object. The source record itself is then not copied.
+
+### run_deep_clone
+
+Inputs: `jobNumber` (model), `draftValidMinutes` = 60 and `minReadSeconds` = 15 (literals). Outputs: `ok`, `status`, `newRecordId`, `resultMessage`.
+
+## Gating Logic
+
+| Gate | Where | Rule |
+|---|---|---|
+| Turn gate | Agent Script | `run_clone` is `available when previewed_this_turn == False`. A preview and its run never share a turn. |
+| Read time | Apex, value from Agent Script | A job previewed less than `minReadSeconds` ago returns TooSoon and copies nothing. Coworker can fit two agent turns into one of its own, which the turn gate cannot see; measured, it did so in 8 seconds. |
+| Retry cap | Agent Script | `preview_clone` is `available when failed_runs < 2`. |
+| Job checks | Apex | The job must be Draft, created by the running user, not older than `draftValidMinutes`, and cover exactly the records the preview found. Two runs at once: the second gets status Busy or the first result. |
+| Allowed objects, depth, record cap | Apex, values from Agent Script | Checked at preview and again at run. |
+
+The confirmation itself is the model's reading of the user's message. When the request comes through Coworker, the "wait for yes" step is in the skill text. The hard controls are the turn gate, the read time, the job checks and the limits. The read time is a time check, not proof that a person confirmed: a calling agent that waits longer than 15 seconds and then claims a yes is stopped only by its own instructions.
+
+## Engine rules (as built)
+
+- **Default children:** a child relationship is copied by default only when its parent field is required, deleted with the parent, and points at one object. Everything else is opt-in through `includeChildren`. Files, notes, activities, emails and team members are always opt-in. Feeds, history, shares and similar bookkeeping are never copied.
+- **Fields:** every field the user can set on create is copied. Formula, auto-number, roll-up and system fields are skipped. Unique and external ID fields are left empty and listed in the preview. Custom fields the user cannot read or set are listed as not copied.
+- **Lookups:** to the parent in the tree, the new parent. To another record in the tree, its copy (patched in a second pass when that copy does not exist yet, for example a parent case). To a record outside the tree, the same record as the source.
+- **Each source record is copied once,** on the first path that reaches it.
+- **Blank stays blank:** an empty source field is written as empty, so Salesforce does not fill in the field's default value. A field in `clearFields` is not sent, so its default applies; the preview says which.
+- **Contracts and orders start as Draft** when the source is activated, because Salesforce does not allow creating an activated one. The preview says so.
+- **Junction copies that touch existing records** (contact roles on opportunities outside the clone, storefronts on existing marketing events) are listed in the preview under "Also linked to existing records".
+- **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
+- **Refused at preview:** a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
+- **Owner:** kept, unless the owner is an inactive user. Then the copy is owned by the running user, with a warning.
+- **Known object quirks handled:** `Opportunity.ContactId` is not sent (the platform would add a second primary contact role); a line item's `TotalPrice` is not sent; direct account-contact relations, recurring activities and person-account contacts are filtered out.
+- **Automation:** the preview counts active Apex triggers and record-triggered flows per object. Copies are saved as normal new records, so that automation runs.
+
+## Limits and known gaps
+
+- Synchronous only. A tree over `maxRecords` is refused at preview. A 492-record tree ran in under 2 seconds with about 0.5 s of CPU in an org with almost no automation; an org with heavy triggers needs its own measurement.
+- No undo action. `Clone_Job__c.Created_Ids__c` holds every created Id, newest level last, so a clone can be removed by deleting those Ids in reverse.
+- Custom fields and links the user cannot set are listed as not copied. Other standard fields the user cannot set are not listed.
+- If automation in the org breaks a platform limit during a run, Salesforce ends the transaction: nothing is saved and the job stays Draft.
+- The agent platform masks anything shaped like a web address in replies, including `Account.Name` and `Contacts.Events`. Summaries and results therefore use ` > ` between names and give a record Id and a `/lightning/r/...` path, never a full URL.
+- A record page does not pass its record to the agent or the skill. The user gives the Id, the link or a name.
+
+## Metadata
+
+| Type | Name |
+|---|---|
+| AiAuthoringBundle | `Deep_Clone_Agent` |
+| ApexClass | `DeepClonePlan`, `DeepCloneEngine`, `DeepClonePreview`, `DeepCloneRun` |
+| CustomObject | `Clone_Job__c` (11 fields) |
+| Layout | `Clone_Job__c-Clone Job Layout` |
+| PermissionSet | `Deep_Clone_User` (agent access, Apex classes, read on `Clone_Job__c`) |
+| Coworker skill | `deep_clone_record`, source in `skill/deep-clone-record/SKILL.md`, deployed with `skill/deploy_skill.py` |
+
+## Tested (2026-12-23)
+
+- **Engine, rolled back:** storefront, account, opportunity, case, menu and event trees; children into an existing record; 1, 2 and 20 copies; a 492-record tree; failure and rollback; expired, changed, unknown and repeated jobs; about 25 malformed or hostile plans.
+- **Field by field:** 831 values compared between source and copy. The only difference was Contract > Status (Activated to Draft), as designed.
+- **Standard user:** copies only with their own access, and cannot run another user's job.
+- **Race, live:** three simultaneous runs of one job created one copy.
+- **Agent, live, version 4:** several parts in one request, plan change, date shift per record, confirm, run, repeat run, change and yes in one message, preview and run in one go (refused), undo, unknown job. Tested on version 3 and not repeated: pressure to skip the preview, a record name that contains instructions, off-topic requests, other objects.
+- **Coworker, live, version 3:** storefront template, account clone, cancel, near miss (show contacts), record name with instructions. The account clone showed that Coworker could run a changed plan without showing it; `minReadSeconds` and a new skill text answer that.
+- **Coworker, live, version 4 and the final design of the skill:** plan change then yes, change and yes in one message (new plan shown first), date shift, repeat run; the whole conversation also in the real Coworker window, where only the record itself was renamed.
+- **Not yet tested:** an org with heavy automation, installing into a second org, the Agentforce panel by hand.
