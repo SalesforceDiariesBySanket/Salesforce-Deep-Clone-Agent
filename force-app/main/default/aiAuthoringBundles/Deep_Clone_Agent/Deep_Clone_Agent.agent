@@ -144,7 +144,10 @@ subagent deep_clone:
               asked for may be missing: "with its contacts, without the contracts" fills both
               include_children and exclude_children. A changed plan is a new plan: send all
               its parts again, not only the change.
-              - include_children: extra child relationship paths to copy.
+              - include_children: extra child relationship paths to copy. The word all means every
+              related list of the record: "everything except cases" is include_children all with
+              exclude_children Cases. Activities are two lists, Tasks and Events; "their"
+              activities hang under that list: Contacts.Tasks, Contacts.Events.
               - exclude_children: paths to leave out. The word all leaves out every default.
               The ending of a name covers every list that ends with it: for "without contact
               roles" send ContactRoles, not a longer name you guess.
@@ -286,7 +289,7 @@ subagent deep_clone:
                     description: "Id (15 or 18 characters) or Lightning link of the record to clone."
                     is_required: True
                 includeChildren: string
-                    description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. Empty copies only the defaults."
+                    description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. Empty copies only the defaults."
                 excludeChildren: string
                     description: "Comma-separated child relationship paths to leave out. The ending of a name covers every list that ends with it, for example ContactRoles. The word all leaves out every default, so only the paths in includeChildren are copied."
                 clearFields: string

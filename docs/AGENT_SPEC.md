@@ -1,6 +1,6 @@
 # Agent Spec: Deep_Clone_Agent
 
-Status: BUILT and DEPLOYED. Version 9 published and active (2026-12-24). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
+Status: BUILT and DEPLOYED. Version 10 published and active (2026-12-24). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
 Built and tested in one Developer Edition org.
 
 ## Purpose & Scope
@@ -104,7 +104,7 @@ Inputs: `jobNumber` (model), `draftValidMinutes` = 60 and `minReadSeconds` = 15 
 | Turn gate | Agent Script | `run_clone` is `available when previewed_this_turn == False`. A preview and its run never share a turn. |
 | Read time | Apex, value from Agent Script | A job previewed less than `minReadSeconds` ago returns TooSoon and copies nothing. Coworker can fit two agent turns into one of its own, which the turn gate cannot see; measured, it did so in 8 seconds. |
 | Retry cap | Agent Script | `preview_clone` is `available when failed_runs < 2`. |
-| Job checks | Apex | The job must be Draft, created by the running user, not older than `draftValidMinutes`, and cover exactly the records the preview found. Two runs at once: the second gets status Busy or the first result. |
+| Job checks | Apex | The job must be Draft, created by the running user, not older than `draftValidMinutes`, and cover exactly the records the preview found, unedited since (Id and last modified date). Two runs at once: the second gets status Busy or the first result. |
 | Allowed objects, depth, record cap | Apex, values from Agent Script | Checked at preview and again at run. |
 | Clone rules | Apex, values from custom metadata | Read at preview and again at run. When they differ, the job returns Expired and copies nothing. |
 
@@ -113,6 +113,9 @@ The confirmation itself is the model's reading of the user's message. When the r
 ## Engine rules (as built)
 
 - **Default children:** a child relationship is copied by default only when its parent field is required, deleted with the parent, and points at one object. Everything else is opt-in through `includeChildren`. Files, notes, activities, emails and team members are always opt-in. Feeds, history, shares and similar bookkeeping are never copied.
+- **Everything:** `all` in `includeChildren` stands for the record's own related lists that hold records, minus the excluded ones. The saved plan names them, so the run copies what the user saw.
+- **A filter includes its list:** a path in `childFilters` is copied without being named in `includeChildren`.
+- **Business warnings, preview only:** won opportunities (unless the plan sets a stage), active duplicate rules for the objects in the plan, files that are shared rather than copied, and records the user cannot see. The last check runs in system mode and says only which related list is affected, never which records or how many. It does not use the user's filters, because a filter could be used to guess hidden values.
 - **Fields:** every field the user can set on create is copied. Formula, auto-number, roll-up and system fields are skipped. Unique and external ID fields are left empty and listed in the preview. Custom fields the user cannot read or set are listed as not copied.
 - **Lookups:** to the parent in the tree, the new parent. To another record in the tree, its copy (patched in a second pass when that copy does not exist yet, for example a parent case). To a record outside the tree, the same record as the source.
 - **Each source record is copied once,** on the first path that reaches it.
@@ -155,6 +158,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 |---|---|
 | AiAuthoringBundle | `Deep_Clone_Agent` |
 | ApexClass | `DeepClonePlan`, `DeepCloneEngine`, `DeepClonePreview`, `DeepCloneRun` |
+| Apex tests | `DeepClonePlanTest`, `DeepClonePlanRefusalTest`, `DeepCloneRunTest`, with `DeepCloneTestData` |
 | CustomObject | `Clone_Job__c` (11 fields) |
 | Custom metadata type | `Clone_Rule__mdt` (4 fields, a validation rule, a list view) |
 | Custom metadata records | `Example_Asset`, `Example_Account_Revenue`, `Example_Email`, all inactive |
@@ -180,4 +184,6 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Coworker, live, version 4 and the final design of the skill:** plan change then yes, change and yes in one message (new plan shown first), date shift, repeat run; the whole conversation also in the real Coworker window, where only the record itself was renamed.
 - **Full round, 2026-12-24, version 9:** all engine, field, rule, delete and large-tree tests repeated. New: temporary triggers and a validation rule (field changes, extra records, four queries and an update per object with 20 copies, blocked saves, a broken query limit), 57 rules at once, a standard user in German, record types, inactive owners, five simultaneous runs, and conversations in English, Spanish and Hinglish, directly and through Coworker.
 - **Found and fixed in that round:** "without contact roles" was sent as `AccountContactRoles`, an empty list, so the roles were copied (now matched by the ending of the name, with a warning for lookalikes); after a broken platform limit the agent offered to retry the same plan; a second record in one request replaced the first plan without a word; "cannot exist without its parent" was read as "cannot be left out".
+- **Version 10, 2026-12-24:** 56 Apex tests, 90% coverage (Plan 89, Engine 90, Preview 95, Run 95); a check-only deployment with `RunSpecifiedTests` passed. Live: an account and a contact edited after the preview, both refused, and an unedited plan that ran. Ten tricky requests, compared with the saved plans. One complete clone with a stage reset directly, and one of "everything except cases" through Coworker (20 records). Repeated with the same results: the field comparison, 473 field rules, 21 mixed cases, the 492-record tree.
+- **Found and fixed in that round:** "everything except cases" copied only the account and its contract; a filter without its list was refused; an edit after the preview was copied without a word; "everything" skipped lists the user has no access to without saying so; a wrong list name in a filter was blamed on `includeChildren`.
 - **Not yet tested:** an org with much real automation, installing into a second org, the Agentforce panel by hand.

@@ -13,7 +13,7 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(required=true label='Source Record' description='Id (15 or 18 characters) or Lightning URL of the record to clone.')
         public String sourceRecord;
 
-        @InvocableVariable(label='Include Children' description='Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. Empty copies only the defaults.')
+        @InvocableVariable(label='Include Children' description='Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. Empty copies only the defaults.')
         public String includeChildren;
 
         @InvocableVariable(label='Exclude Children' description='Comma-separated child relationship paths to leave out. The word all leaves out every default, so only the paths in Include Children are copied.')
@@ -25,7 +25,7 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(label='Set Fields' description='Semicolon-separated name=value pairs. A field name alone changes the record itself, for example Name={value} (Copy). Object.Field changes every copied record of that object. {value} stands for the source value. On date fields +30d or -7d moves the source date, and today is allowed. null empties a field.')
         public String setFields;
 
-        @InvocableVariable(label='Child Filters' description='Semicolon-separated path=condition pairs that limit which child records are copied, for example: Cases=IsClosed = false. The condition is a SOQL WHERE condition on the child object.')
+        @InvocableVariable(label='Child Filters' description='Semicolon-separated path=condition pairs that limit which child records are copied, for example: Cases=IsClosed = false. The condition is a SOQL WHERE condition on the child object. A list named here is copied, also when Include Children does not name it.')
         public String childFilters;
 
         @InvocableVariable(label='Target Parent' description='Optional. Id of an existing record of the same object as the source. When given, the source record itself is not copied and its children are copied into this record.')

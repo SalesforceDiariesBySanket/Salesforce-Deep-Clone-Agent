@@ -1,0 +1,216 @@
+/** What a preview offers and warns about, and the admin rules. */
+@isTest
+private class DeepClonePlanTest {
+
+    @TestSetup
+    static void setup() {
+        DeepCloneTestData.accountTree();
+    }
+
+    private static Id sourceId() {
+        return [SELECT Id FROM Account WHERE Name = 'Clone Source'].Id;
+    }
+
+    private static DeepClonePreview.Request plan() {
+        return DeepCloneTestData.request(sourceId());
+    }
+
+    private static DeepClonePreview.Response preview(DeepClonePreview.Request q) {
+        Test.startTest();
+        DeepClonePreview.Response r = DeepCloneTestData.preview(q);
+        Test.stopTest();
+        return r;
+    }
+
+    private static void assertRefused(DeepClonePreview.Request q, String reason) {
+        DeepClonePreview.Response r = preview(q);
+        Assert.isFalse(r.ok, 'The plan should be refused: ' + r.summary);
+        Assert.areEqual('', r.jobNumber, 'A refused plan has no job.');
+        Assert.isTrue(r.summary.contains(reason), 'Expected "' + reason + '" in: ' + r.summary);
+        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Job__c], 'A refused plan saves nothing.');
+    }
+
+    private static void assertSays(DeepClonePreview.Response r, String text) {
+        Assert.isTrue(r.ok, r.summary);
+        Assert.isTrue(r.summary.contains(text), 'Expected "' + text + '" in: ' + r.summary);
+    }
+
+    private static void assertSilentAbout(DeepClonePreview.Response r, String text) {
+        Assert.isTrue(r.ok, r.summary);
+        Assert.isFalse(r.summary.contains(text), 'Did not expect "' + text + '" in: ' + r.summary);
+    }
+
+    // ---- what is copied ---------------------------------------------------------------------
+
+    @isTest
+    static void shouldOfferOtherLists_WhenOnlyTheRecordIsAskedFor() {
+        DeepClonePreview.Response r = preview(plan());
+        assertSays(r, 'Contacts (Contact): 2 records');
+        Assert.areEqual(1, r.recordCount, 'Only the account itself.');
+        Clone_Job__c job = [SELECT Name, Status__c, Source_Id__c FROM Clone_Job__c];
+        Assert.areEqual('Draft', job.Status__c, 'A preview copies nothing.');
+        Assert.areEqual(r.jobNumber, job.Name, 'The answer names the saved job.');
+        Assert.areEqual(1, [SELECT COUNT() FROM Account], 'A preview creates no account.');
+    }
+
+    @isTest
+    static void shouldCopyEveryListButOne_WhenEverythingExceptCases() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'all';
+        q.excludeChildren = 'Cases';
+        DeepClonePreview.Response r = preview(q);
+        assertSays(r, 'Contacts (Contact): 2 [requested]');
+        assertSays(r, 'Opportunities (Opportunity): 2 [requested]');
+        assertSilentAbout(r, 'Cases (Case): 2 [requested]');
+        String saved = [SELECT Plan__c FROM Clone_Job__c].Plan__c;
+        Assert.isTrue(saved.contains('contacts'), 'The saved plan names the lists the user saw: ' + saved);
+    }
+
+    @isTest
+    static void shouldCopyTheList_WhenOnlyAFilterNamesIt() {
+        DeepClonePreview.Request q = plan();
+        q.childFilters = 'Opportunities=IsClosed = false';
+        assertSays(preview(q), 'Opportunities (Opportunity): 1 [requested] [filter: IsClosed = false]');
+    }
+
+    @isTest
+    static void shouldLeaveOutByEnding_WhenNameIsNotExact() {
+        Id opportunityId = [SELECT Id FROM Opportunity WHERE Name = 'Open deal'].Id;
+        insert new OpportunityContactRole(OpportunityId = opportunityId, ContactId = [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts, Opportunities';
+        q.excludeChildren = 'contact roles';
+        assertSilentAbout(preview(q), 'OpportunityContactRole): 1 [included');
+    }
+
+    @isTest
+    static void shouldWarnAboutLookalike_WhenAnEmptyListIsLeftOut() {
+        Id opportunityId = [SELECT Id FROM Opportunity WHERE Name = 'Open deal'].Id;
+        insert new OpportunityContactRole(OpportunityId = opportunityId, ContactId = [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.excludeChildren = 'AccountContactRoles';
+        assertSays(preview(q), 'is still copied');
+    }
+
+    // ---- warnings ---------------------------------------------------------------------------
+
+    @isTest
+    static void shouldWarn_WhenWonDealsAreCopied() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Opportunities';
+        assertSays(preview(q), 'Opportunities: 1 of them is already won');
+    }
+
+    @isTest
+    static void shouldNotWarnAboutWonDeals_WhenStageIsReset() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Opportunities';
+        q.setFields = 'Opportunity.StageName=' + DeepCloneTestData.OPEN_STAGE;
+        assertSilentAbout(preview(q), 'already won');
+    }
+
+    @isTest
+    static void shouldSayFilesAreShared_WhenFilesAreIncluded() {
+        ContentVersion v = new ContentVersion(Title = 'Quote', PathOnClient = 'quote.txt', VersionData = Blob.valueOf('text'));
+        insert v;
+        insert new ContentDocumentLink(LinkedEntityId = sourceId(), ShareType = 'V',
+            ContentDocumentId = [SELECT ContentDocumentId FROM ContentVersion WHERE Id = :v.Id].ContentDocumentId);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'ContentDocumentLinks';
+        assertSays(preview(q), 'the copies show the SAME files');
+    }
+
+    @isTest
+    static void shouldWarn_WhenSharingHidesRecords() {
+        Id accountId = sourceId();
+        insert new Task(WhatId = accountId, Subject = 'Call', Status = [SELECT ApiName FROM TaskStatus WHERE IsClosed = false LIMIT 1].ApiName);
+        User u = DeepCloneTestData.standardUser();
+        update new Account(Id = accountId, OwnerId = u.Id);
+        DeepClonePreview.Response r;
+        Boolean hidden;
+        System.runAs(u) {
+            hidden = [SELECT COUNT() FROM Task WHERE WhatId = :accountId WITH USER_MODE] == 0;
+            DeepClonePreview.Request q = plan();
+            q.includeChildren = 'Tasks';
+            r = preview(q);
+        }
+        // Whether the task of another user is hidden depends on the activity sharing of the org.
+        Assert.areEqual(hidden, r.summary.contains('You do not have access to some records under Tasks'), r.summary);
+    }
+
+    @isTest
+    static void shouldWarn_WhenEverythingIncludesListsWithoutAccess() {
+        User u = DeepCloneTestData.accountOnlyUser();
+        update new Account(Id = sourceId(), OwnerId = u.Id);
+        DeepClonePreview.Response r;
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'all';
+        System.runAs(u) { r = preview(q); }
+        assertSays(r, 'You do not have access to some records under');
+        Assert.isTrue(r.summary.substringAfter('You do not have access').substringBefore('NOT copied').contains('Contacts'), r.summary);
+    }
+
+    @isTest
+    static void shouldWarn_WhenOrdersLoseTheirContract() {
+        DeepClonePreview.Request q = plan();
+        DeepCloneTestData.contractWithOrder(q.sourceRecord);
+        q.includeChildren = 'Orders';
+        q.excludeChildren = 'Contracts';
+        assertSays(preview(q), 'belong to a contract that is not copied');
+    }
+
+    @isTest
+    static void shouldWarn_WhenAnUnknownListIsLeftOut() {
+        DeepClonePreview.Request q = plan();
+        q.excludeChildren = 'Spaceships';
+        assertSays(preview(q), 'nothing in this plan has that name');
+    }
+
+    // ---- admin rules ------------------------------------------------------------------------
+
+    private static Clone_Rule__mdt rule(String objectName, String fieldName) {
+        return new Clone_Rule__mdt(Object__c = objectName, Field__c = fieldName);
+    }
+
+    @isTest
+    static void shouldBlockObjectAndFields_WhenRulesAreActive() {
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ rule('Case', null), rule('Account', 'Phone'), rule(null, 'Email') };
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts, Cases';
+        DeepClonePreview.Response r = preview(q);
+        assertSays(r, 'Cases (Case): never copied');
+        assertSays(r, 'Account: NOT copied, fixed by an admin: Phone');
+        assertSays(r, 'Contact: NOT copied, fixed by an admin: Email');
+    }
+
+    @isTest
+    static void shouldLeaveBlockedObjectOut_WhenEverythingIsAskedFor() {
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ rule('Case', null) };
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'all';
+        assertSilentAbout(preview(q), 'Cases (Case): 2 [requested]');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenTheRecordItselfIsBlocked() {
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ rule('Account', null) };
+        assertRefused(plan(), 'records are never copied: an admin rule');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenABlockedFieldIsRequired() {
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ rule('Opportunity', 'CloseDate') };
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Opportunities';
+        assertRefused(q, 'an admin rule never copies its value');
+    }
+
+    @isTest
+    static void shouldWarn_WhenARuleHasAWrongName() {
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ rule('Nonsense__c', null), rule('Account', 'Nope__c') };
+        DeepClonePreview.Response r = preview(plan());
+        assertSays(r, 'which does not exist in this org');
+        assertSays(r, 'but that field does not exist');
+    }
+}

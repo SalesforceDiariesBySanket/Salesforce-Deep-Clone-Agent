@@ -117,8 +117,7 @@ public with sharing class DeepCloneRun {
             }
             if (p.fingerprint != DeepClonePlan.fingerprint(r)) {
                 resp.status = 'Expired';
-                resp.resultMessage = 'The records to copy have changed since clone job ' + job.Name + ' was previewed (' +
-                    job.Record_Count__c.intValue() + ' then, ' + (r.total * r.copies) + ' now). Nothing was copied. Preview again and confirm the new plan.';
+                resp.resultMessage = 'The records to copy have changed since clone job ' + job.Name + ' was previewed: records were added, removed or edited. Nothing was copied. Preview again and confirm the new plan.';
                 return resp;
             }
             DeepCloneEngine.Result res = DeepCloneEngine.run(r);

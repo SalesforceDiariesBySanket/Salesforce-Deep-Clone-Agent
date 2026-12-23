@@ -52,11 +52,16 @@ The close dates moved by a year, as asked: 31 Dec 2026 became 31 Dec 2027, and 2
 | Records below those | "with its menus and their menu items" |
 | Only some of them | "only the open opportunities" |
 | Something left out | "without the contracts and contact roles" |
+| Everything, or nearly | "with everything except the cases" |
 | A new name | "call the copy Harborview FY27" |
 | Dates moved | "move the close dates by a year" |
 | A field changed or emptied | "set the stage to Prospecting", "leave the billing address empty" |
 | Several copies | "make 3 copies" |
 | Related records copied into an existing record | "copy the menus of this storefront into that one" |
+
+"Everything" means the related lists of the record itself. Records further down are listed in the plan, and you can add them.
+
+The plan also warns you about things that are easy to miss: won deals that would count as revenue twice, possible duplicates, files that are shared rather than copied, and records you don't have access to.
 
 Some records come along without asking, because they can't exist without their parent, such as contracts and opportunity products. The plan lists them, and you can leave them out.
 
@@ -141,7 +146,15 @@ SMOKE TEST PASSED. Everything above was rolled back.
 
 It uses your newest account. To test another record, put its Id at the top of [smoke_test.apex](scripts/smoke_test.apex).
 
-### 2. Try to break it in the chat
+### 2. Run the Apex tests
+
+56 tests, covering 90% of the code. They create their own data and leave nothing behind.
+
+```bash
+sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --code-coverage --result-format human --wait 10
+```
+
+### 3. Try to break it in the chat
 
 Use a test account that has a few contacts. Type these one after the other:
 
@@ -162,7 +175,7 @@ Step 3 looks like this:
 
 Then open the new account and compare it with the original.
 
-### 3. Remove the test copy
+### 4. Remove the test copy
 
 Put the job number, such as `CLONE-0277`, at the top of [delete_clone.apex](scripts/delete_clone.apex) and run:
 
@@ -208,7 +221,8 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 | You see | Do this |
 |---|---|
 | "is not on the list of objects that may be deep cloned" | Add the object in step 2 of the setup, then repeat step 4 |
-| "The records to copy have changed since…" or "An admin changed the rules…" | Ask for a new plan |
+| "The records to copy have changed since…" or "An admin changed the rules…" | Someone added, removed or edited a record, or changed a rule, after your plan. Ask for a new plan |
+| "You do not have access to some records…" | The copy would be incomplete. Ask someone with access to all of them to make it |
 | "Saving … failed, so nothing was copied" | Read the reason. The agent suggests a change to the plan |
 | Coworker answers without using the skill | Check that it's in your My Skills, and use the words "deep clone" |
 
@@ -219,7 +233,7 @@ More in the [reference](docs/REFERENCE.md#troubleshooting).
 - One copy can have up to 500 records and 3 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
 - People can copy only what they are allowed to see and create.
 - There is no undo button. Use the clean-up script above.
-- **Before production:** no Apex test classes are included, and production needs 75% code coverage. This was tested in one Developer Edition org, not yet in an org with many real triggers and flows. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
+- **Before production:** the Apex tests are included and pass Salesforce's 75% coverage rule. But this was tested in one Developer Edition org, not yet in one with many real triggers and flows. Those share one set of Salesforce limits with the copy, so try your largest record in a sandbox first. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
 
 ## How it works inside
 

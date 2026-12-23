@@ -1,0 +1,227 @@
+/** What a run creates, and when it refuses to run. */
+@isTest
+private class DeepCloneRunTest {
+
+    @TestSetup
+    static void setup() {
+        DeepCloneTestData.accountTree();
+    }
+
+    private static DeepClonePreview.Request plan() {
+        return DeepCloneTestData.request([SELECT Id FROM Account WHERE Name = 'Clone Source'].Id);
+    }
+
+    private static Id cloneIt(DeepClonePreview.Request q) {
+        Test.startTest();
+        Id newId = DeepCloneTestData.cloneIt(q);
+        Test.stopTest();
+        return newId;
+    }
+
+    // ---- the copy ---------------------------------------------------------------------------
+
+    @isTest
+    static void shouldCopyFieldsAndRename_WhenPlanIsConfirmed() {
+        DeepClonePreview.Request q = plan();
+        q.setFields = 'Name={value} (Copy)';
+        q.clearFields = 'Description';
+        Account copy = [SELECT Name, Phone, Description FROM Account WHERE Id = :cloneIt(q)];
+        Assert.areEqual('Clone Source (Copy)', copy.Name, 'The new name.');
+        Assert.areEqual('555-0100', copy.Phone, 'A field nobody mentioned is copied.');
+        Assert.isNull(copy.Description, 'A cleared field stays empty.');
+    }
+
+    @isTest
+    static void shouldPointToTheCopies_WhenRecordsReferToEachOther() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts, Cases';
+        Id newId = cloneIt(q);
+        Contact worker = [SELECT ReportsTo.AccountId, Email FROM Contact WHERE AccountId = :newId AND LastName = 'Worker'];
+        Assert.areEqual(newId, worker.ReportsTo.AccountId, 'The copied contact reports to the copied boss.');
+        Assert.areEqual('bob@example.com', worker.Email, 'The email is copied.');
+        Case child = [SELECT Parent.AccountId FROM Case WHERE AccountId = :newId AND Subject = 'Child case'];
+        Assert.areEqual(newId, child.Parent.AccountId, 'The copied case hangs under the copied parent case.');
+    }
+
+    @isTest
+    static void shouldMoveDatesAndSetStage_WhenAsked() {
+        DeepClonePreview.Request q = plan();
+        q.childFilters = 'Opportunities=IsWon = true';
+        q.setFields = 'Opportunity.CloseDate=+10d;Opportunity.StageName=' + DeepCloneTestData.OPEN_STAGE;
+        Opportunity copy = [SELECT CloseDate, IsWon, Amount FROM Opportunity WHERE AccountId = :cloneIt(q)];
+        Assert.areEqual(Date.newInstance(2030, 3, 10), copy.CloseDate, 'Ten days after the original date.');
+        Assert.isFalse(copy.IsWon, 'The stage was reset.');
+        Assert.areEqual(200, copy.Amount, 'The amount is copied.');
+    }
+
+    @isTest
+    static void shouldCopyBeyondOneTriggerBatch_WhenThereAreManyChildren() {
+        DeepClonePreview.Request q = plan();
+        List<SObject> contacts = new List<SObject>();
+        for (Integer i = 0; i < 251; i++) { contacts.add(new Contact(LastName = 'Bulk ' + i, AccountId = q.sourceRecord)); }
+        DeepCloneTestData.save(contacts);
+        q.includeChildren = 'Contacts';
+        Id newId = cloneIt(q);
+        Assert.areEqual(253, [SELECT COUNT() FROM Contact WHERE AccountId = :newId], 'The 251 new contacts and the 2 from the setup.');
+    }
+
+    @isTest
+    static void shouldMakeSeparateTrees_WhenSeveralCopiesAreAsked() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.copies = 3;
+        q.setFields = 'Name=Clone Triple';
+        cloneIt(q);
+        List<Account> copies = [SELECT Id, (SELECT Id FROM Contacts) FROM Account WHERE Name = 'Clone Triple'];
+        Assert.areEqual(3, copies.size(), 'Three accounts.');
+        for (Account a : copies) { Assert.areEqual(2, a.Contacts.size(), 'Each copy has its own contacts.'); }
+    }
+
+    @isTest
+    static void shouldCopyOnlyChildren_WhenThereIsATarget() {
+        Account target = new Account(Name = 'Clone Target');
+        DeepCloneTestData.save(new List<SObject>{ target });
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.targetParent = target.Id;
+        Assert.areEqual(target.Id, cloneIt(q), 'The existing record is the result.');
+        Assert.areEqual(2, [SELECT COUNT() FROM Contact WHERE AccountId = :target.Id], 'Its new contacts.');
+        Assert.areEqual(2, [SELECT COUNT() FROM Account], 'No new account.');
+    }
+
+    @isTest
+    static void shouldStartAsDraft_WhenContractIsActivated() {
+        DeepClonePreview.Request q = plan();
+        DeepCloneTestData.contractWithOrder(q.sourceRecord);
+        q.includeChildren = 'Contracts, Orders';
+        Id newId = cloneIt(q);
+        Contract copy = [SELECT Id, StatusCode FROM Contract WHERE AccountId = :newId];
+        Assert.areEqual('Draft', copy.StatusCode, 'Salesforce does not allow a new activated contract.');
+        Assert.areEqual(copy.Id, [SELECT ContractId FROM Order WHERE AccountId = :newId].ContractId, 'The order belongs to the copied contract.');
+    }
+
+    @isTest
+    static void shouldNotTouchOriginalTasks_WhenACaseEmailIsCopied() {
+        Case source = [SELECT Id FROM Case WHERE Subject = 'Parent case'];
+        insert new EmailMessage(ParentId = source.Id, Subject = 'Hello', FromAddress = 'a@example.com', ToAddress = 'b@example.com', Status = '1', Incoming = true);
+        DeepClonePreview.Request q = DeepCloneTestData.request(source.Id);
+        q.includeChildren = 'EmailMessages, Tasks';
+        Id newId = cloneIt(q);
+        Assert.areEqual(1, [SELECT COUNT() FROM EmailMessage WHERE ParentId = :newId], 'The email is copied once.');
+        Integer tasksBefore = [SELECT COUNT() FROM Task WHERE WhatId = :source.Id];
+        delete [SELECT Id FROM Case WHERE Id = :newId];
+        Assert.areEqual(tasksBefore, [SELECT COUNT() FROM Task WHERE WhatId = :source.Id], 'Deleting the copy leaves the original tasks alone.');
+    }
+
+    @isTest
+    static void shouldNotCopyBlockedValues_WhenRulesAreActive() {
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{
+            new Clone_Rule__mdt(Object__c = 'Account', Field__c = 'Phone'), new Clone_Rule__mdt(Field__c = 'Email') };
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        Account copy = [SELECT Phone, (SELECT Email FROM Contacts) FROM Account WHERE Id = :cloneIt(q)];
+        Assert.isNull(copy.Phone, 'Blocked on accounts.');
+        for (Contact c : copy.Contacts) { Assert.isNull(c.Email, 'Blocked on every object.'); }
+    }
+
+    @isTest
+    static void shouldGiveCopiesToTheUser_WhenTheOwnerIsInactive() {
+        User former = DeepCloneTestData.standardUser();
+        DeepClonePreview.Request q = plan();
+        update new Account(Id = q.sourceRecord, OwnerId = former.Id);
+        System.runAs(DeepCloneTestData.me()) { update new User(Id = former.Id, IsActive = false); }
+        Assert.areEqual(UserInfo.getUserId(), [SELECT OwnerId FROM Account WHERE Id = :cloneIt(q)].OwnerId, 'An inactive user cannot own a new record.');
+    }
+
+    // ---- when nothing may be copied -----------------------------------------------------------
+
+    private static DeepCloneRun.Response runAfter(DeepClonePreview.Response p, Integer minReadSeconds) {
+        Test.startTest();
+        DeepCloneRun.Response r = DeepCloneTestData.run(p.jobNumber, minReadSeconds);
+        Test.stopTest();
+        return r;
+    }
+
+    private static void assertNothingCopied(DeepCloneRun.Response r, String status) {
+        Assert.areEqual(status, r.status, r.resultMessage);
+        Assert.areEqual(1, [SELECT COUNT() FROM Account], 'No account was created.');
+        Assert.areEqual(2, [SELECT COUNT() FROM Contact], 'No contact was created.');
+    }
+
+    @isTest
+    static void shouldCopyOnce_WhenAJobRunsTwice() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        DeepCloneRun.Response first = DeepCloneTestData.run(p.jobNumber, 0);
+        DeepCloneRun.Response second = runAfter(p, 0);
+        Assert.areEqual(first.newRecordId, second.newRecordId, 'The second run reports the first result.');
+        Assert.areEqual(2, [SELECT COUNT() FROM Account], 'The original and one copy.');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenThePlanWasShownSecondsAgo() {
+        assertNothingCopied(runAfter(DeepCloneTestData.preview(plan()), 15), 'TooSoon');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenThePreviewIsOld() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        Test.setCreatedDate([SELECT Id FROM Clone_Job__c].Id, Datetime.now().addHours(-2));
+        assertNothingCopied(runAfter(p, 0), 'Expired');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenARecordWasAddedAfterThePreview() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Opportunities';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+        insert new Opportunity(Name = 'Late deal', AccountId = q.sourceRecord, StageName = DeepCloneTestData.OPEN_STAGE, CloseDate = Date.newInstance(2030, 1, 1));
+        assertNothingCopied(runAfter(p, 0), 'Expired');
+    }
+
+    @isTest
+    static void shouldNoticeAnEdit_WhenTheTimeOfChangeDiffers() {
+        // A test cannot move LastModifiedDate of an existing record, so compare the two hashes directly.
+        DeepClonePlan.Resolved before = new DeepClonePlan.Resolved();
+        before.stamps.add('001000000000001AAA@1');
+        DeepClonePlan.Resolved after = new DeepClonePlan.Resolved();
+        after.stamps.add('001000000000001AAA@2');
+        Assert.areNotEqual(DeepClonePlan.fingerprint(before), DeepClonePlan.fingerprint(after), 'An edit changes the fingerprint.');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenAdminRulesChangedAfterThePreview() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ new Clone_Rule__mdt(Object__c = 'Account', Field__c = 'Phone') };
+        assertNothingCopied(runAfter(p, 0), 'Expired');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenTheJobDoesNotExist() {
+        Test.startTest();
+        DeepCloneRun.Response r = DeepCloneTestData.run('CLONE-999999', 0);
+        Test.stopTest();
+        assertNothingCopied(r, 'NotFound');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenTheJobBelongsToSomeoneElse() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        DeepCloneRun.Response r;
+        System.runAs(DeepCloneTestData.standardUser()) { r = runAfter(p, 0); }
+        assertNothingCopied(r, 'NotFound');
+    }
+
+    @isTest
+    static void shouldSaveNothing_WhenOneRecordCannotBeSaved() {
+        // The email passes the preview as text, but Salesforce refuses it when the contacts are saved.
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.setFields = 'Contact.Email=not-an-email';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+        Assert.isTrue(p.ok, p.summary);
+        DeepCloneRun.Response r = runAfter(p, 0);
+        assertNothingCopied(r, 'Failed');
+        Assert.isTrue(r.resultMessage.contains('Email'), 'The reason names the field: ' + r.resultMessage);
+        Assert.areEqual('Failed', DeepCloneTestData.run(p.jobNumber, 0).status, 'A failed job cannot run again.');
+    }
+}
