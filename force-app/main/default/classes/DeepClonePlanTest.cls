@@ -27,7 +27,7 @@ private class DeepClonePlanTest {
         Assert.isFalse(r.ok, 'The plan should be refused: ' + r.summary);
         Assert.areEqual('', r.jobNumber, 'A refused plan has no job.');
         Assert.isTrue(r.summary.contains(reason), 'Expected "' + reason + '" in: ' + r.summary);
-        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Job__c], 'A refused plan saves nothing.');
+        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Job__c WITH SYSTEM_MODE], 'A refused plan saves nothing.');
     }
 
     private static void assertSays(DeepClonePreview.Response r, String text) {
@@ -47,7 +47,7 @@ private class DeepClonePlanTest {
         DeepClonePreview.Response r = preview(plan());
         assertSays(r, 'Contacts (Contact): 2 records');
         Assert.areEqual(1, r.recordCount, 'Only the account itself.');
-        Clone_Job__c job = [SELECT Name, Status__c, Source_Id__c FROM Clone_Job__c];
+        Clone_Job__c job = [SELECT Name, Status__c, Source_Id__c FROM Clone_Job__c WITH SYSTEM_MODE];
         Assert.areEqual('Draft', job.Status__c, 'A preview copies nothing.');
         Assert.areEqual(r.jobNumber, job.Name, 'The answer names the saved job.');
         Assert.areEqual(1, [SELECT COUNT() FROM Account], 'A preview creates no account.');
@@ -62,7 +62,7 @@ private class DeepClonePlanTest {
         assertSays(r, 'Contacts (Contact): 2 [requested]');
         assertSays(r, 'Opportunities (Opportunity): 2 [requested]');
         assertSilentAbout(r, 'Cases (Case): 2 [requested]');
-        String saved = [SELECT Plan__c FROM Clone_Job__c].Plan__c;
+        String saved = [SELECT Plan__c FROM Clone_Job__c WITH SYSTEM_MODE].Plan__c;
         Assert.isTrue(saved.contains('contacts'), 'The saved plan names the lists the user saw: ' + saved);
     }
 

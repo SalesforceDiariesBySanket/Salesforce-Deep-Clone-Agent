@@ -4,7 +4,7 @@
  * The summary it returns is the engine's own reading of the request, so what the user confirms
  * is what will run. The run action takes only the job number.
  *
- * maxDepth, maxRecords, allowedObjects and the two never-copy lists have no defaults here: the
+ * maxDepth, maxRecords, backgroundAbove and allowedObjects have no defaults here: the
  * agent passes them as literals, so the limits live in one visible place (the agent script).
  */
 public with sharing class DeepClonePreview {
@@ -42,6 +42,9 @@ public with sharing class DeepClonePreview {
 
         @InvocableVariable(required=true label='Allowed Objects' description='Comma-separated API names of the objects whose records may be deep cloned.')
         public String allowedObjects;
+
+        @InvocableVariable(label='Background Above' description='A clone with more records than this runs in the background, in parts. Empty: everything runs in one go.')
+        public Decimal backgroundAbove;
     }
 
     public class Response {
@@ -89,7 +92,9 @@ public with sharing class DeepClonePreview {
         p.copies = q.copies == null ? 1 : q.copies.intValue();
         p.maxDepth = q.maxDepth == null ? 0 : q.maxDepth.intValue();
         p.maxRecords = q.maxRecords == null ? 0 : q.maxRecords.intValue();
+        p.maxRecords = Math.min(p.maxRecords, DeepCloneBackground.MAX_RECORDS);
         p.allowedObjects = q.allowedObjects;
+        p.backgroundAbove = q.backgroundAbove == null ? null : q.backgroundAbove.intValue();
         DeepClonePlan.loadRules(p);
 
         DeepClonePlan.Resolved r;

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
     <fullName>Status__c</fullName>
-    <description>Draft after a preview, Done or Failed after a run. Only a Draft can run.</description>
+    <description>Draft after a preview, Done or Failed after a run. Running while a large job is copied in the background, Undoing while a failed one is deleted again. Only a Draft can run.</description>
     <label>Status</label>
     <required>false</required>
     <type>Picklist</type>
@@ -10,6 +10,8 @@
         <valueSetDefinition>
             <sorted>false</sorted>
             <value><fullName>Draft</fullName><default>true</default><label>Draft</label></value>
+            <value><fullName>Running</fullName><default>false</default><label>Running</label></value>
+            <value><fullName>Undoing</fullName><default>false</default><label>Undoing</label></value>
             <value><fullName>Done</fullName><default>false</default><label>Done</label></value>
             <value><fullName>Failed</fullName><default>false</default><label>Failed</label></value>
         </valueSetDefinition>

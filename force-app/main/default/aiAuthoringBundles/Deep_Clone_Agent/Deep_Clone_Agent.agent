@@ -8,12 +8,14 @@
 # The model decides WHAT to copy: which child relationships, which fields to
 # change, which rows to leave out. It never copies data itself.
 # Apex decides HOW: DeepClonePreview works out the plan and saves it as a draft
-# Clone_Job__c; DeepCloneRun copies that saved plan, all or nothing, once.
+# Clone_Job__c; DeepCloneRun copies that saved plan, all or nothing, once. A plan
+# with more than background_above records is copied in the background, in parts; if
+# that fails, the records it made are deleted again.
 #
 # THE CONTROLS, in three layers
 # ---------------------------------------------------------------------------
-# 1. Limits are literals in the preview call below: max_depth, max_records, the
-#    list of objects that may be cloned. What is never copied is not here: Apex
+# 1. Limits are literals in the preview call below: max_depth, max_records,
+#    background_above, the list of objects that may be cloned. What is never copied is not here: Apex
 #    reads it from the Clone Rule custom metadata, so this agent cannot change it.
 # 2. Turn gate: run_clone is not available in the turn that made a preview, so
 #    a preview and its run can never share one turn. The user sees the plan first.
@@ -38,7 +40,8 @@ system:
         1. Preview. The preview action works out exactly what would be copied and saves it
            as a draft clone job with a number such as CLONE-0007. It copies nothing.
         2. The user reads the plan and confirms it in a later message.
-        3. Run. The run action copies that saved job, all or nothing.
+        3. Run. The run action copies that saved job, all or nothing. A large job is copied
+           in the background and takes some minutes.
 
         RULES - these are absolute:
         - Never say records were copied unless the run action returned status Done in this
@@ -87,7 +90,7 @@ variables:
     previewed_this_turn: mutable boolean = False
         description: "The turn gate. True from a preview until the end of that turn, so the run cannot happen in the same turn."
     run_status: mutable string = ""
-        description: "Status of a run made in this turn: Done, Failed, TooSoon, Expired, Busy or NotFound. FailedCounted once a failure has been counted. Empty again after the turn."
+        description: "Status of a run made in this turn: Done, Running, Failed, TooHeavy, TooSoon, Expired, Busy or NotFound. FailedCounted once a failure has been counted. Empty again after the turn."
     failed_runs: mutable number = 0
         description: "Failed runs in a row. Capped at 2, reset by a run that works."
 
@@ -170,7 +173,7 @@ subagent deep_clone:
 
               AFTER A PREVIEW: check that everything the user wanted left out is really gone
               from the plan; if not, say so. Then show the job number, the total, every line of what will be
-              copied, the related records that are not included, the field changes, the
+              copied, how it runs if the preview says so, the related records that are not included, the field changes, the
               automation, the links to existing records, the admin rules and the warnings. Leave out
               a heading the preview has no lines for; without an admin rules section there are no
               admin rules to mention. Then ask the user to confirm or to change the plan.
@@ -193,12 +196,16 @@ subagent deep_clone:
               counts exactly as returned. If the run gives no result or a system error, never
               guess: call {!@actions.run_clone} once more with the same job number in the next
               message. That is safe, because a finished job is never copied twice.
-              The one exception is an Apex limit error (LimitException, too many SOQL queries,
-              CPU time limit): nothing was copied, and the same plan will fail again, so do not
-              offer to retry it. Say that the automation in this org does too much work for this
-              many records at once, and offer a smaller plan: fewer related lists or fewer
-              copies. If a small plan fails too, an admin has to look at the automation. Any other
-              status means nothing was copied; say why in the action's own words.
+              Status Running means the copy has started in the background and is NOT done: say
+              so, never that the records were copied. Asked how far a job is, call
+              {!@actions.run_clone} with its number: that only reads the progress or the result.
+              TOO HEAVY: an Apex limit error (LimitException, too many SOQL queries, CPU time
+              limit) or status TooHeavy means nothing was copied, because the automation in this
+              org does too much work for one go. Say so and offer to copy the same job in the
+              background, in parts: it takes some minutes, and the copy is incomplete until it is
+              done. Only when the user agrees, call {!@actions.run_clone} with that job number
+              and inBackground True. Any other status means nothing was copied; say why in the
+              action's own words.
 
               TO UNDO: you cannot undo or delete. Say so without running anything. The user can
               delete the new top record, which also deletes the records that cannot exist
@@ -232,6 +239,11 @@ subagent deep_clone:
                   that the source data or the rule the error names needs to be looked at by
                   them or their admin before trying again in a new conversation.
 
+            if @variables.run_status == "Running":
+                | That job is being copied in the background and is not done yet. Give its job
+                  number and the progress the action returned. Say that a notification comes when
+                  it is done and that the user can ask you for this job at any time.
+
             if @variables.run_status == "Busy":
                 | That job is being run right now by another request. Say so, and tell the user
                   to ask for its result in a minute. Do not preview again.
@@ -256,7 +268,8 @@ subagent deep_clone:
                 with targetParent = ...
                 with copies = ...
                 with maxDepth = 3
-                with maxRecords = 500
+                with maxRecords = 5000
+                with backgroundAbove = 500
                 with allowedObjects = "Account,Opportunity,Case,Storefront__c,Menu__c,Marketing_Event__c"
                 set @variables.job_number = @outputs.jobNumber
                 set @variables.preview_ok = @outputs.ok
@@ -264,8 +277,9 @@ subagent deep_clone:
                 available when @variables.failed_runs < 2
 
             run_clone: @actions.run_deep_clone
-                description: "Copy the records of one previewed clone job, all or nothing. Only when the user's latest message clearly confirms that job number's plan."
+                description: "Copy the records of one previewed clone job, all or nothing. Only when the user's latest message clearly confirms that job number's plan, or asks how far a job is that was already started."
                 with jobNumber = ...
+                with inBackground = ...
                 with draftValidMinutes = 60
                 with minReadSeconds = 15
                 set @variables.run_status = @outputs.status
@@ -311,6 +325,8 @@ subagent deep_clone:
                 allowedObjects: string
                     description: "Comma-separated API names of the objects whose records may be deep cloned."
                     is_required: True
+                backgroundAbove: number
+                    description: "A clone with more records than this runs in the background, in parts."
             outputs:
                 ok: boolean
                     description: "True when the plan is valid and a job was saved."
@@ -322,12 +338,12 @@ subagent deep_clone:
                     description: "How many records the clone would create."
                     filter_from_agent: False
                 summary: string
-                    description: "What would be copied, related records not included, field changes, automation and warnings; or why the plan was rejected."
+                    description: "What would be copied, how it runs, related records not included, field changes, automation and warnings; or why the plan was rejected."
                     filter_from_agent: False
 
         run_deep_clone:
             label: "Run Deep Clone"
-            description: "Runs one draft clone job once, all or nothing. Running the same job again copies nothing and returns the first result."
+            description: "Runs one draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing and returns its result or its progress."
             target: "apex://DeepCloneRun"
             include_in_progress_indicator: True
             progress_indicator_message: "Copying the records..."
@@ -335,6 +351,8 @@ subagent deep_clone:
                 jobNumber: string
                     description: "Number of the clone job a preview returned, for example CLONE-0007."
                     is_required: True
+                inBackground: boolean
+                    description: "True only when the user agreed to copy this job in the background after it proved too heavy, or asked for that. Otherwise False."
                 draftValidMinutes: number
                     description: "How many minutes after its preview a draft job may still be run."
                     is_required: True
@@ -346,7 +364,7 @@ subagent deep_clone:
                     description: "True when the records exist."
                     filter_from_agent: False
                 status: string
-                    description: "Done, Failed, TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound."
+                    description: "Done, Running (being copied in the background, not complete yet), Failed, TooHeavy (broke a Salesforce limit, nothing copied), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound."
                     filter_from_agent: False
                 newRecordId: string
                     description: "Id of the new top record."

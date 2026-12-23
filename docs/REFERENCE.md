@@ -2,7 +2,7 @@
 
 The details behind the [README](../README.md). For the design itself, see the [agent spec](AGENT_SPEC.md).
 
-**On this page:** [What keeps it under control](#what-keeps-it-under-control) · [What is copied](#what-is-copied) · [Change the limits](#change-the-limits) · [Admin rules](#admin-rules) · [Known limits](#known-limits) · [Troubleshooting](#troubleshooting) · [What has been tested](#what-has-been-tested) · [What's in this repository](#whats-in-this-repository)
+**On this page:** [What keeps it under control](#what-keeps-it-under-control) · [What is copied](#what-is-copied) · [Change the limits](#change-the-limits) · [Admin rules](#admin-rules) · [Large clones](#large-clones) · [Known limits](#known-limits) · [Troubleshooting](#troubleshooting) · [What has been tested](#what-has-been-tested) · [What's in this repository](#whats-in-this-repository)
 
 ## What keeps it under control
 
@@ -14,10 +14,10 @@ The details behind the [README](../README.md). For the design itself, see the [a
 | Runs once | Running a finished job again copies nothing. |
 | Checks for changes | If a record to copy was added, removed or edited after the preview, the job expires. |
 | Warnings in the preview | Won deals, active duplicate rules, shared files, and records you have no access to. |
-| All or nothing | Any save error rolls back the whole clone. |
+| All or nothing | Up to 500 records, any save error rolls back the whole clone. A larger clone deletes the records it made if it can't finish. |
 | Your access only | You can copy only what you can read and create. |
 | Admin rules | Objects and fields with a Clone Rule are never copied, whoever asks. |
-| Limits | 3 levels of children, 500 records, and only the objects on a list. |
+| Limits | 3 levels of children, 5,000 records, and only the objects on a list. |
 
 ## What is copied
 
@@ -39,7 +39,8 @@ The limits are plain values in [Deep_Clone_Agent.agent](../force-app/main/defaul
 |---|---|---|
 | `allowedObjects` | 6 objects | Objects you can start a clone from |
 | `maxDepth` | 3 | Levels of children below the record |
-| `maxRecords` | 500 | Most records one clone may create |
+| `maxRecords` | 5000 | Most records one clone may create. More than 5,000 isn't possible |
+| `backgroundAbove` | 500 | A clone with more records than this runs in the background |
 | `draftValidMinutes` | 60 | How long a preview stays valid |
 | `minReadSeconds` | 15 | Shortest time between a preview and its run |
 
@@ -65,10 +66,23 @@ Each **Clone Rule** record (Setup > Custom Metadata Types > Clone Rule > Manage 
 - **Typing mistakes:** a rule with a wrong name does nothing until you correct it. If the rule names an object, the preview warns you. A field on its own gives **no** warning when it is misspelled, so preview one record that has the field and check that it is listed under the admin rules.
 - **Clean-up:** the preview shows these warnings to everyone who clones, so fix or delete broken rules.
 
+## Large clones
+
+A clone with more than 500 records runs in the background. So does a smaller one that has very many related lists, or that you choose to run there because the automation is too heavy.
+
+- **In parts:** up to 200 records at a time, each part with its own Salesforce limits. A part that breaks a limit is tried again with fewer records, down to one. A locked record is tried again up to three times.
+- **Progress:** every part is saved together with its place in the job, so nothing is copied twice or forgotten. The clone job shows the status `Running`.
+- **Links between records** are completed at the end, when all copies exist.
+- **When it can't finish:** the status becomes `Undoing`, the records it made are deleted, and then it becomes `Failed` with the reason. This works even if you aren't allowed to delete such records yourself. Deleted records go to the Recycle Bin. If some can't be deleted, the job lists their Ids in **Created Ids**.
+- **When it stops,** for example because an admin aborted it in Setup: ask the agent for the job number. After 10 minutes without progress, asking starts it again where it stopped.
+- **Edits while it runs:** a record edited before its turn is copied with the newer values, and the result says so. If a record is deleted before its turn, the clone is undone.
+
 ## Known limits
 
-- **Everything runs in one transaction.** Triggers and flows on the copied records share its limits, such as 100 queries. Try a large clone in a sandbox first if your org has a lot of automation.
-- **At most 500 records per clone.** An account with 600 contacts is refused, unless you filter it or raise the limit.
+- **Automation shares the limits of the copy.** Up to 500 records are copied in one transaction, so heavy triggers and flows can break its 100-query limit. Then nothing is saved and you can run the same plan in the background.
+- **A single record can be too heavy.** If the automation breaks a limit for one record alone, the background can't help either.
+- **A background clone is not one transaction.** People and reports can see the unfinished copy, and messages that automation has sent can't be taken back.
+- **At most 5,000 records per clone.**
 - **The hidden-records warning is a help, not a guarantee.** It covers the related lists in the plan. It says that something is hidden, never which records or how many.
 - **The Apex tests need** the Contract and Order objects and can fail in an org with its own required fields or validation rules on accounts, contacts, opportunities, cases, contracts or orders. If that happens, add the missing values in `DeepCloneTestData`.
 - **The 15-second rule is a time check, not proof of a yes.** If a calling agent waits longer and wrongly says you confirmed, only its instructions stop it.
@@ -84,10 +98,12 @@ Each **Clone Rule** record (Setup > Custom Metadata Types > Clone Rule > Manage 
 | "You do not have access to some records under…" | Those records are left out. For a complete copy, someone with access to all of them has to run the clone. |
 | "An admin changed the rules for what may be copied since…" | Ask for a new preview. |
 | "was previewed only seconds ago" | Read the plan, then confirm again. |
-| "Saving … failed, so nothing was copied" | A required field, validation rule or trigger blocked it. The agent suggests one change to the plan. |
-| "Too many SOQL queries" or "CPU time limit" | The automation in your org does too much work for this many records at once. Nothing was copied. Leave out some related lists or make fewer copies. Trying the same plan again fails again. |
+| "Saving … failed" | A required field, validation rule or trigger blocked it, and nothing was copied. The agent suggests one change to the plan. |
+| "Too many SOQL queries" or "CPU time limit" | The automation in your org does too much work for this many records at once. Nothing was copied. Let the agent run the same job in the background. |
+| A job stays `Running` | Ask the agent for the job number. After 10 minutes without progress it starts again where it stopped. |
+| A deployment of these classes is refused because of pending Apex jobs | A background clone is running. Wait until it is done, then deploy again. |
 | "this ID value isn't valid for the user" with `RecordTypeId` | You may not use the record type of the source. Say "leave the record type empty" or name one you can use. |
-| "larger than the limit of 500 records" | Leave something out, add a filter, or raise `maxRecords`. |
+| "larger than the limit of 5000 records" | Leave something out, add a filter, or raise `maxRecords`. |
 | Coworker answers without using the skill | Check that the skill is in your My Skills, and use the words "deep clone". |
 | Coworker says the agent isn't in the catalog | Check that the agent is active and that you have the `Deep_Clone_User` permission set. |
 | "You've reached the Agentforce Coworker request limit" | This is Coworker's own limit. Wait 15 to 30 minutes, or use the Deep Clone Agent directly. |
@@ -123,6 +139,16 @@ Added in version 10, also on 24 December 2026:
 - Ten tricky requests, such as "everything except cases". Nine gave the right plan at once. The tenth asked for deals "owned by nobody", which Salesforce doesn't allow, and was refused with the reason.
 - The field comparison, the 473 field rules and the combinations again, with the same results.
 
+Added in version 11, also on 24 December 2026:
+
+- A clone of 2,501 records in the background, under 2 minutes. Every record was compared: no wrong field, no missing record, and all 2,199 links between records pointed at the copies.
+- 4,402 records as two copies in one job. Each copy was compared in the same way.
+- A trigger with three queries per contact. The normal run broke the limit and saved nothing. The background run broke it once, went on with smaller parts and finished.
+- A trigger that blocked one contact in the middle of a large clone. Every record made before it was deleted again. The same with a failure at the very end, when 200 copied cases were already linked to copied contacts.
+- A background clone aborted in the middle and started again by asking for the job. Nothing was missing or doubled.
+- A large and a heavy clone in conversations with the agent, and a large one through Coworker.
+- 74 Apex tests, 92% coverage, and all earlier copy tests again with the same results.
+
 **Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
 
 ## What's in this repository
@@ -130,10 +156,11 @@ Added in version 10, also on 24 December 2026:
 | Path | What it is |
 |---|---|
 | `force-app/main/default/aiAuthoringBundles/Deep_Clone_Agent` | The agent, in Agent Script |
-| `force-app/main/default/classes` | `DeepClonePlan` (works out the plan), `DeepCloneEngine` (copies), `DeepClonePreview` and `DeepCloneRun` (the agent's two actions), and their tests |
+| `force-app/main/default/classes` | `DeepClonePlan` (works out the plan), `DeepCloneEngine` (copies), `DeepCloneBackground` (copies large plans in parts), `DeepClonePreview` and `DeepCloneRun` (the agent's two actions), and their tests |
 | `force-app/main/default/objects/Clone_Job__c` | The saved plan and log of each clone |
 | `force-app/main/default/objects/Clone_Rule__mdt` | The type for the admin rules |
 | `force-app/main/default/customMetadata` | Three example rules, switched off |
+| `force-app/main/default/notificationtypes` | The notification for a finished background clone |
 | `force-app/main/default/permissionsets` | `Deep_Clone_User` |
 | `skill/` | The Coworker skill and the script that deploys it |
 | `scripts/` | The smoke test and the clean-up script |

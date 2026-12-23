@@ -6,6 +6,9 @@
  * triggers, flows and duplicate rules all apply. The caller owns the savepoint: any failure
  * here throws, and the caller rolls everything back.
  *
+ * run() copies a whole plan in one transaction. DeepCloneBackground copies a large plan part by
+ * part with the same methods: saveUnits() for the records, finishUnits() for what is left.
+ *
  * Lookups:
  *   - to the parent in this tree          -> the new parent
  *   - to another record in this tree      -> the new copy (patched in a second pass when that
@@ -24,10 +27,55 @@ public with sharing class DeepCloneEngine {
         public List<String> warnings = new List<String>();
     }
 
+    /** One record to make: this source record, for this copy. */
+    public class Unit {
+        public Integer copy;
+        public Id sourceId;
+        public Unit(Integer copy, Id sourceId) {
+            this.copy = copy;
+            this.sourceId = sourceId;
+        }
+    }
+
+    /** What one transaction of a clone knows. */
+    public class Context {
+        public DeepClonePlan.Resolved r;
+        public Result res = new Result();
+        /** per copy: source record -> its new record */
+        public List<Map<Id, Id>> idMaps = new List<Map<Id, Id>>();
+        /** fields left empty at first because the record they point at had no copy yet */
+        public Set<String> waitingFields = new Set<String>();
+        /** set in the background: a source edited after this moment gets a warning */
+        public Datetime startedAt;
+        private List<Deferred> deferred = new List<Deferred>();
+        private List<NeverCheck> checks = new List<NeverCheck>();
+        private Set<String> warned = new Set<String>();
+
+        public Context(DeepClonePlan.Resolved r) {
+            this.r = r;
+            for (Integer c = 0; c < r.copies; c++) {
+                idMaps.add(new Map<Id, Id>());
+                if (r.targetParentId != null) { idMaps[c].put(r.sourceId, r.targetParentId); }
+            }
+        }
+
+        private void warnOnce(String key, String text) {
+            if (warned.add(key)) { res.warnings.add(text); }
+        }
+    }
+
     private class Deferred {
         SObject rec;
         String field;
         Id sourceRef;
+        Integer copy;
+    }
+
+    /** Which fields of one level are not copied as they are. */
+    private class Rules {
+        Set<String> clears = new Set<String>();
+        Map<String, String> sets = new Map<String, String>();
+        Set<String> dropped = new Set<String>();
     }
 
     /** Copies with an admin field rule, to look at once everything is saved. */
@@ -58,169 +106,231 @@ public with sharing class DeepCloneEngine {
 
     /** Rows are read once per level; all copies of a level are saved together. */
     public static Result run(DeepClonePlan.Resolved r) {
-        Result res = new Result();
-        List<Map<Id, Id>> idMaps = new List<Map<Id, Id>>();
-        List<List<Deferred>> deferred = new List<List<Deferred>>();
-        for (Integer c = 0; c < r.copies; c++) {
-            idMaps.add(new Map<Id, Id>());
-            deferred.add(new List<Deferred>());
+        Context ctx = new Context(r);
+        if (r.targetParentId != null) {
+            for (Integer c = 0; c < r.copies; c++) { ctx.res.rootIds.add(r.targetParentId); }
         }
-        Set<String> warned = new Set<String>();
-        List<NeverCheck> checks = new List<NeverCheck>();
-
         for (DeepClonePlan.Node n : r.nodes) {
-            if (n.depth == 0 && r.targetParentId != null) {
-                for (Map<Id, Id> idMap : idMaps) { idMap.put(r.sourceId, r.targetParentId); }
-                res.rootIds.add(r.targetParentId);
-                continue;
-            }
-            if (n.sourceIds.isEmpty()) { continue; }
+            if (n.sourceIds.isEmpty() || (n.depth == 0 && r.targetParentId != null)) { continue; }
             if (Limits.getQueries() >= Limits.getLimitQueries() - 2) {
-                throw new CloneException('The clone, together with the automation it started, reached the Salesforce query limit. Nothing was copied. Copy fewer related lists at once.');
+                throw new CloneException('The clone, together with the automation it started, reached the Salesforce query limit.');
             }
-
-            DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
-            String key = n.objectName.toLowerCase();
-            Set<String> clears = new Set<String>();
-            Map<String, String> sets = new Map<String, String>();
-            for (String rule : new List<String>{ key, DeepClonePlan.ROOT }) {
-                if (rule == DeepClonePlan.ROOT && n.depth > 0) { continue; }
-                if (r.clearByObject.containsKey(rule)) { clears.addAll(r.clearByObject.get(rule)); }
-                if (r.setByObject.containsKey(rule)) { sets.putAll(r.setByObject.get(rule)); }
-            }
-            if (r.neverByObject.containsKey(key)) { clears.addAll(r.neverByObject.get(key)); }
-            Set<String> dropped = new Set<String>();
-            if (DROP_FIELDS.containsKey(key)) { dropped.addAll(DROP_FIELDS.get(key)); }
-            for (String f : sets.keySet()) { dropped.addAll(DeepClonePlan.replacedBy(info, f)); }
-            Boolean personAccounts = key == 'account' && info.hasPersonAccounts;
-            Boolean draftOnly = DeepClonePlan.startsAsDraft(n.objectName) && !sets.containsKey('status') && !clears.contains('status');
-
-            // ---- read the source rows: only fields this user may read and set ---------------
-            Set<String> selectFields = new Set<String>{ 'Id' };
-            selectFields.addAll(info.copyFields);
-            for (String f : sets.keySet()) { selectFields.add(info.settable.get(f).getName()); }
-            if (personAccounts) { selectFields.add('IsPersonAccount'); }
-            if (draftOnly) { selectFields.add('StatusCode'); }
-            List<SObject> rows = Database.queryWithBinds(
-                'SELECT ' + String.join(new List<String>(selectFields), ', ') +
-                ' FROM ' + n.objectName + ' WHERE Id IN :ids ORDER BY Id',
-                new Map<String, Object>{ 'ids' => n.sourceIds }, AccessLevel.USER_MODE);
-            if (info.settable.containsKey('ownerid')) { findInactiveOwners(rows); }
-
-            // ---- build the copies, field by field -------------------------------------------
-            List<SObject> fresh = new List<SObject>();
+            List<Unit> units = new List<Unit>();
             for (Integer copy = 0; copy < r.copies; copy++) {
-              Map<Id, Id> idMap = idMaps[copy];
-              for (SObject row : rows) {
-                SObject c = info.token.newSObject();
-                Boolean isPerson = personAccounts && (Boolean) row.get('IsPersonAccount');
-                for (String f : info.copyFields) {
-                    String lf = f.toLowerCase();
-                    Object v = row.get(f);
-                    Boolean isParent = f == n.parentField;
-                    if (!isParent && (clears.contains(lf) || sets.containsKey(lf) || dropped.contains(lf))) { continue; }
-                    if (isPerson && lf == 'name') { continue; }
-                    Schema.DescribeFieldResult fd = info.settable.get(lf);
-                    if (v == null) {
-                        // Say "empty" out loud, or Salesforce fills in the field's default value.
-                        if (fd.isNillable() && DeepClonePlan.hasDefault(fd)) { c.put(f, null); }
+                for (Id sourceId : n.sourceIds) { units.add(new Unit(copy, sourceId)); }
+            }
+            saveUnits(ctx, n, units);
+        }
+        linkDeferred(ctx);
+        warnAboutReturned(checkNever(ctx), ctx.res);
+        return ctx.res;
+    }
+
+    private static Rules rulesFor(DeepClonePlan.Resolved r, DeepClonePlan.Node n, DeepClonePlan.ObjInfo info) {
+        Rules out = new Rules();
+        String key = n.objectName.toLowerCase();
+        for (String rule : new List<String>{ key, DeepClonePlan.ROOT }) {
+            if (rule == DeepClonePlan.ROOT && n.depth > 0) { continue; }
+            if (r.clearByObject.containsKey(rule)) { out.clears.addAll(r.clearByObject.get(rule)); }
+            if (r.setByObject.containsKey(rule)) { out.sets.putAll(r.setByObject.get(rule)); }
+        }
+        if (r.neverByObject.containsKey(key)) { out.clears.addAll(r.neverByObject.get(key)); }
+        if (DROP_FIELDS.containsKey(key)) { out.dropped.addAll(DROP_FIELDS.get(key)); }
+        for (String f : out.sets.keySet()) { out.dropped.addAll(DeepClonePlan.replacedBy(info, f)); }
+        return out;
+    }
+
+    private static Map<Id, SObject> readByIds(String objectName, Set<String> fields, List<Unit> units) {
+        Set<Id> ids = new Set<Id>();
+        for (Unit u : units) { ids.add(u.sourceId); }
+        return new Map<Id, SObject>(Database.queryWithBinds(
+            'SELECT ' + String.join(new List<String>(fields), ', ') + ' FROM ' + objectName + ' WHERE Id IN :ids',
+            new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE));
+    }
+
+    /** Makes the records of these units, all of one level, and remembers their new Ids in the context. */
+    public static void saveUnits(Context ctx, DeepClonePlan.Node n, List<Unit> units) {
+        DeepClonePlan.Resolved r = ctx.r;
+        Result res = ctx.res;
+        DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
+        String key = n.objectName.toLowerCase();
+        Rules rules = rulesFor(r, n, info);
+        Set<String> clears = rules.clears;
+        Map<String, String> sets = rules.sets;
+        Set<String> dropped = rules.dropped;
+        Boolean personAccounts = key == 'account' && info.hasPersonAccounts;
+        Boolean draftOnly = DeepClonePlan.startsAsDraft(n.objectName) && !sets.containsKey('status') && !clears.contains('status');
+
+        // ---- read the source rows: only fields this user may read and set -------------------
+        Set<String> selectFields = new Set<String>{ 'Id' };
+        selectFields.addAll(info.copyFields);
+        for (String f : sets.keySet()) { selectFields.add(info.settable.get(f).getName()); }
+        if (personAccounts) { selectFields.add('IsPersonAccount'); }
+        if (draftOnly) { selectFields.add('StatusCode'); }
+        Boolean checkEdits = ctx.startedAt != null && DeepClonePlan.hasStamp(info);
+        if (checkEdits) { selectFields.add('LastModifiedDate'); }
+        Map<Id, SObject> rows = readByIds(n.objectName, selectFields, units);
+        if (info.settable.containsKey('ownerid')) { findInactiveOwners(rows.values()); }
+
+        // ---- build the copies, field by field -----------------------------------------------
+        List<SObject> fresh = new List<SObject>();
+        for (Unit unit : units) {
+            SObject row = rows.get(unit.sourceId);
+            if (row == null) {
+                throw new CloneException('The source record ' + unit.sourceId + ' (' + label(n) + ') was deleted, or you lost access to it, while the clone was running.');
+            }
+            if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) {
+                ctx.warnOnce('edited.' + key, 'Some ' + info.name + ' source records were edited while the clone was running. Their copies have the newer values.');
+            }
+            Map<Id, Id> idMap = ctx.idMaps[unit.copy];
+            SObject c = info.token.newSObject();
+            Boolean isPerson = personAccounts && (Boolean) row.get('IsPersonAccount');
+            for (String f : info.copyFields) {
+                String lf = f.toLowerCase();
+                Object v = row.get(f);
+                Boolean isParent = f == n.parentField;
+                if (!isParent && (clears.contains(lf) || sets.containsKey(lf) || dropped.contains(lf))) { continue; }
+                if (isPerson && lf == 'name') { continue; }
+                Schema.DescribeFieldResult fd = info.settable.get(lf);
+                if (v == null) {
+                    // Say "empty" out loud, or Salesforce fills in the field's default value.
+                    if (fd.isNillable() && DeepClonePlan.hasDefault(fd)) { c.put(f, null); }
+                    continue;
+                }
+
+                if (fd.getType() == Schema.DisplayType.REFERENCE) {
+                    Id ref = (Id) v;
+                    if (idMap.containsKey(ref)) {
+                        c.put(f, idMap.get(ref));
                         continue;
                     }
-
-                    if (fd.getType() == Schema.DisplayType.REFERENCE) {
-                        Id ref = (Id) v;
-                        if (idMap.containsKey(ref)) {
-                            c.put(f, idMap.get(ref));
+                    if (r.allSourceIds.contains(ref)) {
+                        // Points at a record of this tree that has no copy yet.
+                        if (fd.isNillable() && fd.isUpdateable()) {
+                            Deferred d = new Deferred();
+                            d.rec = c;
+                            d.field = f;
+                            d.sourceRef = ref;
+                            d.copy = unit.copy;
+                            ctx.deferred.add(d);
+                            ctx.waitingFields.add(f);
                             continue;
                         }
-                        if (r.allSourceIds.contains(ref)) {
-                            // Points at a record of this tree that has no copy yet.
-                            if (fd.isNillable() && fd.isUpdateable()) {
-                                Deferred d = new Deferred();
-                                d.rec = c;
-                                d.field = f;
-                                d.sourceRef = ref;
-                                deferred[copy].add(d);
-                                continue;
-                            }
-                            if (!warned.contains(key + '.' + lf)) {
-                                warned.add(key + '.' + lf);
-                                res.warnings.add(info.name + ' > ' + f + ' is required and points at a record that is copied later, so the copies keep pointing at the original record.');
-                            }
-                        }
-                        if (key == 'order' && lf == 'contractid' && DeepClonePlan.losesContract(r, row)) { continue; }
-                        if (lf == 'ownerid' && inactiveOwners.contains(ref)) {
-                            c.put(f, UserInfo.getUserId());
-                            if (!warned.contains('owner')) {
-                                warned.add('owner');
-                                res.warnings.add('Some source records are owned by inactive users. Their copies are owned by you.');
-                            }
-                            continue;
-                        }
-                        c.put(f, ref);
+                        ctx.warnOnce(key + '.' + lf, info.name + ' > ' + f + ' is required and points at a record that is copied later, so the copies keep pointing at the original record.');
+                    }
+                    if (key == 'order' && lf == 'contractid' && DeepClonePlan.losesContract(r, row)) { continue; }
+                    if (lf == 'ownerid' && inactiveOwners.contains(ref)) {
+                        c.put(f, UserInfo.getUserId());
+                        ctx.warnOnce('owner', 'Some source records are owned by inactive users. Their copies are owned by you.');
                         continue;
                     }
-                    c.put(f, v);
+                    c.put(f, ref);
+                    continue;
                 }
-                for (String lf : sets.keySet()) {
-                    Schema.DescribeFieldResult fd = info.settable.get(lf);
-                    if (fd.getName() == n.parentField) { continue; }
-                    c.put(fd.getName(), DeepClonePlan.convert(fd, sets.get(lf), row.get(fd.getName())));
-                }
-                if (draftOnly && row.get('StatusCode') != 'Draft') { c.put('Status', draftStatus(key)); }
-                fresh.add(c);
-              }
+                c.put(f, v);
             }
-
-            // ---- save through the normal user-mode path -------------------------------------
-            Database.DMLOptions opts = new Database.DMLOptions();
-            opts.optAllOrNone = true;
-            opts.DuplicateRuleHeader.allowSave = true;
-            try {
-                Database.insert(fresh, opts, AccessLevel.USER_MODE);
-            } catch (DmlException e) {
-                throw new CloneException(explain(n, e, r.neverByObject.get(key)));
-            } catch (Exception e) {
-                throw new CloneException('Saving ' + n.objectName + ' records (' + label(n) + ') failed: ' + e.getMessage());
+            for (String lf : sets.keySet()) {
+                Schema.DescribeFieldResult fd = info.settable.get(lf);
+                if (fd.getName() == n.parentField) { continue; }
+                c.put(fd.getName(), DeepClonePlan.convert(fd, sets.get(lf), row.get(fd.getName())));
             }
-
-            for (Integer i = 0; i < fresh.size(); i++) {
-                idMaps[i / rows.size()].put(rows[Math.mod(i, rows.size())].Id, fresh[i].Id);
-                res.createdIds.add(fresh[i].Id);
-                if (n.depth == 0) { res.rootIds.add(fresh[i].Id); }
-            }
-            if (r.neverByObject.containsKey(key)) {
-                NeverCheck check = new NeverCheck();
-                check.objectName = n.objectName;
-                for (String f : r.neverByObject.get(key)) {
-                    String name = info.settable.get(f).getName();
-                    if (selectFields.contains(name) && name != n.parentField && !sets.containsKey(f) && !dropped.contains(f) &&
-                        !DeepClonePlan.hasDefault(info.settable.get(f))) { check.fields.add(name); }
-                }
-                for (Integer i = 0; i < fresh.size(); i++) { check.sourceByCopy.put(fresh[i].Id, rows[Math.mod(i, rows.size())]); }
-                if (!check.fields.isEmpty()) { checks.add(check); }
-            }
-            if (!res.counts.containsKey(n.objectName)) {
-                res.counts.put(n.objectName, 0);
-                res.objectOrder.add(n.objectName);
-            }
-            res.counts.put(n.objectName, res.counts.get(n.objectName) + fresh.size());
+            if (draftOnly && row.get('StatusCode') != 'Draft') { c.put('Status', draftStatus(key)); }
+            fresh.add(c);
         }
 
-        patchDeferred(deferred, idMaps);
-        checkNever(checks, res);
-        return res;
+        // ---- save through the normal user-mode path -----------------------------------------
+        Database.DMLOptions opts = new Database.DMLOptions();
+        opts.optAllOrNone = true;
+        opts.DuplicateRuleHeader.allowSave = true;
+        try {
+            Database.insert(fresh, opts, AccessLevel.USER_MODE);
+        } catch (DmlException e) {
+            throw new CloneException(explain(n, e, r.neverByObject.get(key)));
+        } catch (Exception e) {
+            throw new CloneException('Saving ' + n.objectName + ' records (' + label(n) + ') failed: ' + e.getMessage());
+        }
+
+        for (Integer i = 0; i < fresh.size(); i++) {
+            ctx.idMaps[units[i].copy].put(units[i].sourceId, fresh[i].Id);
+            res.createdIds.add(fresh[i].Id);
+            if (n.depth == 0) { res.rootIds.add(fresh[i].Id); }
+        }
+        addNeverCheck(ctx, n, info, rules, units, rows);
+        if (!res.counts.containsKey(n.objectName)) {
+            res.counts.put(n.objectName, 0);
+            res.objectOrder.add(n.objectName);
+        }
+        res.counts.put(n.objectName, res.counts.get(n.objectName) + fresh.size());
+    }
+
+    /** The fields of this level that an admin rule leaves out and that Salesforce could fill in again. */
+    public static Set<String> neverFields(DeepClonePlan.Resolved r, DeepClonePlan.Node n) {
+        DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
+        return neverFields(r, n, info, rulesFor(r, n, info));
+    }
+
+    private static Set<String> neverFields(DeepClonePlan.Resolved r, DeepClonePlan.Node n, DeepClonePlan.ObjInfo info, Rules rules) {
+        Set<String> out = new Set<String>();
+        Set<String> never = r.neverByObject.get(n.objectName.toLowerCase());
+        if (never == null) { return out; }
+        Set<String> copied = new Set<String>(info.copyFields);
+        for (String f : never) {
+            String name = info.settable.get(f).getName();
+            if (copied.contains(name) && name != n.parentField && !rules.sets.containsKey(f) && !rules.dropped.contains(f) &&
+                !DeepClonePlan.hasDefault(info.settable.get(f))) { out.add(name); }
+        }
+        return out;
+    }
+
+    private static void addNeverCheck(Context ctx, DeepClonePlan.Node n, DeepClonePlan.ObjInfo info, Rules rules, List<Unit> units, Map<Id, SObject> rows) {
+        NeverCheck check = new NeverCheck();
+        check.objectName = n.objectName;
+        check.fields.addAll(neverFields(ctx.r, n, info, rules));
+        if (check.fields.isEmpty()) { return; }
+        for (Unit u : units) { check.sourceByCopy.put(ctx.idMaps[u.copy].get(u.sourceId), rows.get(u.sourceId)); }
+        ctx.checks.add(check);
+    }
+
+    /**
+     * Background only, once all records exist: points the waiting lookups at their copies and returns the
+     * blocked fields whose value came back. run() does the same from memory.
+     */
+    public static Set<String> finishUnits(Context ctx, DeepClonePlan.Node n, Set<String> waiting, List<Unit> units) {
+        DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
+        Set<String> fields = neverFields(ctx.r, n);
+        fields.add('Id');
+        fields.addAll(waiting);
+        Map<Id, SObject> rows = readByIds(n.objectName, fields, units);
+        for (Unit u : units) {
+            SObject row = rows.get(u.sourceId);
+            if (row == null) { continue; }
+            for (String f : waiting) {
+                Id ref = (Id) row.get(f);
+                if (ref == null || !ctx.idMaps[u.copy].containsKey(ref)) { continue; }
+                Deferred d = new Deferred();
+                d.rec = info.token.newSObject(ctx.idMaps[u.copy].get(u.sourceId));
+                d.field = f;
+                d.sourceRef = ref;
+                d.copy = u.copy;
+                ctx.deferred.add(d);
+            }
+        }
+        linkDeferred(ctx);
+        List<Unit> found = new List<Unit>();
+        for (Unit u : units) { if (rows.containsKey(u.sourceId)) { found.add(u); } }
+        addNeverCheck(ctx, n, info, rulesFor(ctx.r, n, info), found, rows);
+        return checkNever(ctx);
     }
 
     /**
      * Salesforce or automation can work a blocked value out again (an amount from its line items,
      * a probability from its stage). The clone cannot prevent that, so it says so.
      */
-    private static void checkNever(List<NeverCheck> checks, Result res) {
+    private static Set<String> checkNever(Context ctx) {
         Set<String> back = new Set<String>();
-        for (NeverCheck check : checks) {
+        for (NeverCheck check : ctx.checks) {
             if (Limits.getQueries() >= Limits.getLimitQueries() - 2) {
-                res.warnings.add('There was no room left to check whether Salesforce filled in values that an admin rule never copies.');
+                ctx.res.warnings.add('There was no room left to check whether Salesforce filled in values that an admin rule never copies.');
                 break;
             }
             Set<Id> ids = check.sourceByCopy.keySet();
@@ -232,6 +342,10 @@ public with sharing class DeepCloneEngine {
                 }
             }
         }
+        return back;
+    }
+
+    public static void warnAboutReturned(Set<String> back, Result res) {
         if (!back.isEmpty()) {
             res.warnings.add('An admin rule never copies ' + String.join(new List<String>(back), ', ') +
                 ', but Salesforce filled in the same value again from other data in the copy. Check it.');
@@ -253,19 +367,17 @@ public with sharing class DeepCloneEngine {
     }
 
     /** Second pass: lookups between records of the tree whose target did not exist at insert. */
-    private static void patchDeferred(List<List<Deferred>> deferred, List<Map<Id, Id>> idMaps) {
+    private static void linkDeferred(Context ctx) {
         Map<Id, SObject> byId = new Map<Id, SObject>();
-        for (Integer copy = 0; copy < deferred.size(); copy++) {
-            for (Deferred d : deferred[copy]) {
-                Id newRef = idMaps[copy].get(d.sourceRef);
-                if (newRef == null || d.rec.Id == null) { continue; }
-                SObject u = byId.get(d.rec.Id);
-                if (u == null) {
-                    u = d.rec.getSObjectType().newSObject(d.rec.Id);
-                    byId.put(d.rec.Id, u);
-                }
-                u.put(d.field, newRef);
+        for (Deferred d : ctx.deferred) {
+            Id newRef = ctx.idMaps[d.copy].get(d.sourceRef);
+            if (newRef == null || d.rec.Id == null) { continue; }
+            SObject u = byId.get(d.rec.Id);
+            if (u == null) {
+                u = d.rec.getSObjectType().newSObject(d.rec.Id);
+                byId.put(d.rec.Id, u);
             }
+            u.put(d.field, newRef);
         }
         Map<String, List<SObject>> byType = new Map<String, List<SObject>>();
         for (SObject u : byId.values()) {
@@ -333,7 +445,7 @@ public with sharing class DeepCloneEngine {
             seen.add(msg);
             parts.add(msg);
         }
-        return 'Saving ' + n.objectName + ' records (' + label(n) + ') failed, so nothing was copied. ' +
+        return 'Saving ' + n.objectName + ' records (' + label(n) + ') failed. ' +
             String.join(parts, ' | ') + neverHint(n.objectName, never);
     }
 

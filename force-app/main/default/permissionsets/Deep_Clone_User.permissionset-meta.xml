@@ -5,6 +5,10 @@
         <enabled>true</enabled>
     </agentAccesses>
     <classAccesses>
+        <apexClass>DeepCloneBackground</apexClass>
+        <enabled>true</enabled>
+    </classAccesses>
+    <classAccesses>
         <apexClass>DeepCloneEngine</apexClass>
         <enabled>true</enabled>
     </classAccesses>

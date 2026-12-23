@@ -28,6 +28,8 @@ public with sharing class DeepClonePlan {
         public Integer maxDepth;
         public Integer maxRecords;
         public String allowedObjects;
+        /** A plan with more records than this is copied in the background, in parts. */
+        public Integer backgroundAbove;
         /** Admin rules, filled by loadRules. The request cannot lift them. */
         public String neverCopyObjects;
         public String neverCopyFields;
@@ -73,6 +75,8 @@ public with sharing class DeepClonePlan {
         public List<String> available = new List<String>();
         /** child paths (lower case) the plan wants but that hold no records */
         public Set<String> emptyPaths = new Set<String>();
+        /** too large for one transaction: copied in parts by DeepCloneBackground */
+        public Boolean background = false;
         /** queries the walk itself used, to judge whether the run fits the platform limits */
         public Integer walkQueries = 0;
         /** object name (lower case), or ROOT for the record itself -> field names (lower case) not to copy */
@@ -250,7 +254,7 @@ public with sharing class DeepClonePlan {
         return EncodingUtil.convertToHex(Crypto.generateDigest('SHA-256', Blob.valueOf(String.join(parts, ','))));
     }
 
-    private static Boolean hasStamp(ObjInfo i) {
+    public static Boolean hasStamp(ObjInfo i) {
         return i.d.fields.getMap().containsKey('lastmodifieddate');
     }
 
@@ -267,8 +271,9 @@ public with sharing class DeepClonePlan {
         return false;
     }
 
-    private static Map<String, ObjInfo> infoCache = new Map<String, ObjInfo>();
+    @TestVisible private static Map<String, ObjInfo> infoCache = new Map<String, ObjInfo>();
 
+    /** Only for objects of the current plan: resolve and restore have loaded those. */
     public static ObjInfo info(String objectName) {
         return infoCache.get(objectName.toLowerCase());
     }
@@ -596,8 +601,11 @@ public with sharing class DeepClonePlan {
         }
         r.walkQueries = Limits.getQueries() - queriesBefore;
 
-        // The run repeats this walk, then reads each level once. Keep a margin for automation.
-        if (tooWide || r.walkQueries + r.nodes.size() > 75) {
+        // The run repeats this walk, then reads each level once. Keep a margin for automation, or
+        // let the background read each level in a transaction of its own.
+        r.background = (req.backgroundAbove != null && r.total * r.copies > req.backgroundAbove) ||
+            r.walkQueries + r.nodes.size() > 75;
+        if (tooWide || r.walkQueries > 75) {
             r.errors.add('This plan covers too many different related lists for one clone (Salesforce allows 100 queries in one run). Leave some out with excludeChildren, or clone in two steps with targetParent.');
         }
 
@@ -1039,6 +1047,24 @@ public with sharing class DeepClonePlan {
     // Field rules: clearFields and setFields
     // ---------------------------------------------------------------------------------------
 
+    /** A part of a background clone starts from the saved list of records, not from a new search. */
+    public static Resolved restore(Request req, List<Node> nodes) {
+        Resolved r = new Resolved();
+        r.request = req;
+        r.sourceId = findId(req.sourceRecord);
+        r.targetParentId = findId(req.targetParent);
+        r.rootObject = info(r.sourceId.getSObjectType()).name;
+        r.copies = (req.copies == null || req.copies < 1) ? 1 : req.copies;
+        r.nodes = nodes;
+        for (Node n : nodes) {
+            info(Schema.describeSObjects(new List<String>{ n.objectName })[0].getSObjectType());
+            r.allSourceIds.addAll(n.sourceIds);
+            if (n.depth > 0 || r.targetParentId == null) { r.total += n.sourceIds.size(); }
+        }
+        resolveFieldRules(r);
+        return r;
+    }
+
     private static void resolveFieldRules(Resolved r) {
         Set<String> objectsInTree = new Set<String>();
         for (Node n : r.nodes) {
@@ -1358,6 +1384,13 @@ public with sharing class DeepClonePlan {
             out.add('- ' + show(n.path) + ' (' + n.objectName + '): ' + n.sourceIds.size() +
                 (n.byDefault ? ' [included by default, can be left out]' : ' [requested]') +
                 (n.filter != null ? ' [filter: ' + n.filter + ']' : ''));
+        }
+
+        if (r.background) {
+            out.add('');
+            out.add('How it runs: in the background, in parts, because it is too large for one go. This takes some minutes. ' +
+                'Until it is done, the copy can be seen but is not complete. If a part fails, the records made so far are deleted again; ' +
+                'messages that automation has already sent cannot be taken back.');
         }
 
         if (!r.available.isEmpty()) {

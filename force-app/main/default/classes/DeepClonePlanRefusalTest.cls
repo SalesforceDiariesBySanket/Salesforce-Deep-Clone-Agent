@@ -27,7 +27,7 @@ private class DeepClonePlanRefusalTest {
         Assert.isFalse(r.ok, 'The plan should be refused: ' + r.summary);
         Assert.areEqual('', r.jobNumber, 'A refused plan has no job.');
         Assert.isTrue(r.summary.contains(reason), 'Expected "' + reason + '" in: ' + r.summary);
-        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Job__c], 'A refused plan saves nothing.');
+        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Job__c WITH SYSTEM_MODE], 'A refused plan saves nothing.');
     }
 
     private static Id deletedAccount() {

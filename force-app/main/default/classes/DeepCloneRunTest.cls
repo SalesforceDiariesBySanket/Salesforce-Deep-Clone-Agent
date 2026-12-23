@@ -165,7 +165,7 @@ private class DeepCloneRunTest {
     @isTest
     static void shouldRefuse_WhenThePreviewIsOld() {
         DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
-        Test.setCreatedDate([SELECT Id FROM Clone_Job__c].Id, Datetime.now().addHours(-2));
+        Test.setCreatedDate([SELECT Id FROM Clone_Job__c WITH SYSTEM_MODE].Id, Datetime.now().addHours(-2));
         assertNothingCopied(runAfter(p, 0), 'Expired');
     }
 

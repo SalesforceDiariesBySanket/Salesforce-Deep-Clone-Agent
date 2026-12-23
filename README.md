@@ -8,7 +8,7 @@ It always works in three steps:
 
 1. **You ask.** The agent shows you a plan. Nothing is copied yet.
 2. **You check the plan** and change it if you want to.
-3. **You say yes.** Everything is copied in one go. If anything fails, nothing is saved.
+3. **You say yes.** Everything is copied. If anything fails, nothing is left behind.
 
 ![The plan: what will be created, what is left out, which fields change](docs/images/1-preview.png)
 
@@ -65,6 +65,17 @@ The plan also warns you about things that are easy to miss: won deals that would
 
 Some records come along without asking, because they can't exist without their parent, such as contracts and opportunity products. The plan lists them, and you can leave them out.
 
+### Large records
+
+Up to 500 records are copied at once, while you wait. A larger copy, up to 5,000 records, runs in the background. The plan says so before you say yes.
+
+- Ask "how far is CLONE-0128?" at any time. You also get a Salesforce notification when it's done or has failed.
+- About 2,500 records took under 2 minutes in the test org. Automation in your org makes it slower.
+- Until it's done, the copy can be seen but isn't complete.
+- If it can't finish, the records it made are deleted again. Emails that your automation has already sent can't be taken back.
+
+If your org's automation is too heavy for a normal copy, nothing is saved and the agent offers to run the same plan in the background.
+
 ### See what was copied before
 
 Every plan and every copy is saved as a **Clone Job** record: what was planned, what happened, and the new record's Id.
@@ -100,7 +111,7 @@ The last three come from the demo org. Replace them with your own objects, or re
 **3. Deploy the code**
 
 ```bash
-sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/customMetadata
+sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/customMetadata --source-dir force-app/main/default/notificationtypes
 ```
 
 **4. Turn on the agent**
@@ -148,10 +159,10 @@ It uses your newest account. To test another record, put its Id at the top of [s
 
 ### 2. Run the Apex tests
 
-56 tests, covering 90% of the code. They create their own data and leave nothing behind.
+74 tests, covering 92% of the code. They create their own data and leave nothing behind.
 
 ```bash
-sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --code-coverage --result-format human --wait 10
+sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --code-coverage --result-format human --wait 10
 ```
 
 ### 3. Try to break it in the chat
@@ -183,7 +194,7 @@ Put the job number, such as `CLONE-0277`, at the top of [delete_clone.apex](scri
 sf apex run -o myorg -f scripts/delete_clone.apex
 ```
 
-It deletes the records that job created. Anything you added to the copy yourself may go with it.
+It deletes the records that job created, up to 2,000 at a time. Run it again until it says "Nothing is left". Anything you added to the copy yourself may go with it.
 
 ## Choose what is never copied
 
@@ -222,18 +233,20 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 |---|---|
 | "is not on the list of objects that may be deep cloned" | Add the object in step 2 of the setup, then repeat step 4 |
 | "The records to copy have changed since…" or "An admin changed the rules…" | Someone added, removed or edited a record, or changed a rule, after your plan. Ask for a new plan |
+| "Too many SOQL queries" | Your org's automation is too heavy for one go. Nothing was copied. Say yes when the agent offers the background |
+| A background copy seems stuck | Ask the agent for the job number. If it has been silent for 10 minutes, asking starts it again where it stopped |
 | "You do not have access to some records…" | The copy would be incomplete. Ask someone with access to all of them to make it |
-| "Saving … failed, so nothing was copied" | Read the reason. The agent suggests a change to the plan |
+| "Saving … failed" | Nothing was copied. Read the reason. The agent suggests a change to the plan |
 | Coworker answers without using the skill | Check that it's in your My Skills, and use the words "deep clone" |
 
 More in the [reference](docs/REFERENCE.md#troubleshooting).
 
 ## Good to know
 
-- One copy can have up to 500 records and 3 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
+- One copy can have up to 5,000 records and 3 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
 - People can copy only what they are allowed to see and create.
 - There is no undo button. Use the clean-up script above.
-- **Before production:** the Apex tests are included and pass Salesforce's 75% coverage rule. But this was tested in one Developer Edition org, not yet in one with many real triggers and flows. Those share one set of Salesforce limits with the copy, so try your largest record in a sandbox first. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
+- **Before production:** the Apex tests are included and pass Salesforce's 75% coverage rule. But this was tested in one Developer Edition org, not yet in one with many real triggers and flows. Try your largest record in a sandbox first. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
 
 ## How it works inside
 
