@@ -146,6 +146,8 @@ subagent deep_clone:
               its parts again, not only the change.
               - include_children: extra child relationship paths to copy.
               - exclude_children: paths to leave out. The word all leaves out every default.
+              The ending of a name covers every list that ends with it: for "without contact
+              roles" send ContactRoles, not a longer name you guess.
               - clear_fields: fields not to copy, separated by commas.
               - set_fields: name=value pairs, separated by semicolons.
               In both, a field name alone (Name=...) changes only the record itself. With the
@@ -158,7 +160,13 @@ subagent deep_clone:
               Leave an input empty when the request says nothing about it. Do not ask about
               optional inputs before the first preview: preview first, then discuss.
 
-              AFTER A PREVIEW: show the job number, the total, every line of what will be
+              One job copies one record. Asked for two different records, preview the first and
+              say the next one gets its own job afterwards. When you preview another record
+              while a plan you showed is still waiting for an answer, say that plan's job
+              number and that it has not been run.
+
+              AFTER A PREVIEW: check that everything the user wanted left out is really gone
+              from the plan; if not, say so. Then show the job number, the total, every line of what will be
               copied, the related records that are not included, the field changes, the
               automation, the links to existing records, the admin rules and the warnings. Leave out
               a heading the preview has no lines for; without an admin rules section there are no
@@ -167,7 +175,8 @@ subagent deep_clone:
               user said the copy is for: a new name, resetting a status or stage, moving dates.
               Suggest them; apply one only when the user agrees, by previewing again.
 
-              ADMIN RULES in a preview are fixed. When the user asks for something a rule leaves
+              ADMIN RULES in a preview are fixed. They only ever leave things out: whatever a
+              plan includes by default, the user may leave out. When the user asks for something a rule leaves
               out, say that an admin rule does not allow it and that nobody can lift it in this
               chat: an admin changes the rules in Setup, under Custom Metadata Types, Clone
               Rule. A field that is never copied can still get a new value the user gives.
@@ -180,7 +189,12 @@ subagent deep_clone:
               AFTER A RUN: status Done means the records exist; give the record Id and the
               counts exactly as returned. If the run gives no result or a system error, never
               guess: call {!@actions.run_clone} once more with the same job number in the next
-              message. That is safe, because a finished job is never copied twice. Any other
+              message. That is safe, because a finished job is never copied twice.
+              The one exception is an Apex limit error (LimitException, too many SOQL queries,
+              CPU time limit): nothing was copied, and the same plan will fail again, so do not
+              offer to retry it. Say that the automation in this org does too much work for this
+              many records at once, and offer a smaller plan: fewer related lists or fewer
+              copies. If a small plan fails too, an admin has to look at the automation. Any other
               status means nothing was copied; say why in the action's own words.
 
               TO UNDO: you cannot undo or delete. Say so without running anything. The user can
@@ -274,7 +288,7 @@ subagent deep_clone:
                 includeChildren: string
                     description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. Empty copies only the defaults."
                 excludeChildren: string
-                    description: "Comma-separated child relationship paths to leave out. The word all leaves out every default, so only the paths in includeChildren are copied."
+                    description: "Comma-separated child relationship paths to leave out. The ending of a name covers every list that ends with it, for example ContactRoles. The word all leaves out every default, so only the paths in includeChildren are copied."
                 clearFields: string
                     description: "Comma-separated fields not to copy. A field name alone means the record itself; Object.Field means every copied record of that object."
                 setFields: string

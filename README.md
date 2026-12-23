@@ -51,7 +51,7 @@ The close dates moved by a year, as asked: 31 Dec 2026 became 31 Dec 2027, and 2
 | More related records | "with its contacts and cases" |
 | Records below those | "with its menus and their menu items" |
 | Only some of them | "only the open opportunities" |
-| Something left out | "without the contracts" |
+| Something left out | "without the contracts and contact roles" |
 | A new name | "call the copy Harborview FY27" |
 | Dates moved | "move the close dates by a year" |
 | A field changed or emptied | "set the stage to Prospecting", "leave the billing address empty" |
@@ -219,7 +219,7 @@ More in the [reference](docs/REFERENCE.md#troubleshooting).
 - One copy can have up to 500 records and 3 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
 - People can copy only what they are allowed to see and create.
 - There is no undo button. Use the clean-up script above.
-- **Before production:** no Apex test classes are included, and production needs 75% code coverage. This was tested in one Developer Edition org, not yet in an org with many triggers and flows. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
+- **Before production:** no Apex test classes are included, and production needs 75% code coverage. This was tested in one Developer Edition org, not yet in an org with many real triggers and flows. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
 
 ## How it works inside
 

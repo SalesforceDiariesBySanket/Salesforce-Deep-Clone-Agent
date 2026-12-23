@@ -1,6 +1,6 @@
 # Agent Spec: Deep_Clone_Agent
 
-Status: BUILT and DEPLOYED. Version 8 published and active (2026-12-23). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
+Status: BUILT and DEPLOYED. Version 9 published and active (2026-12-24). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
 Built and tested in one Developer Edition org.
 
 ## Purpose & Scope
@@ -87,6 +87,7 @@ Input formats:
 
 - Paths are child relationship names joined from the source record down: `Contacts`, `Menus__r.Menu_Items__r`. `Contacts > Events` is accepted too.
 - A nested relationship may be named alone (`OpportunityContactRoles`). It then means that relationship at any level, unless the source record itself has one of that name.
+- In `excludeChildren` the ending of a name is enough: `ContactRoles` leaves out every default list whose name ends with it, unless the source record itself has a relationship of that exact name. When an excluded list has a lookalike that is still copied (`AccountContactRoles`, `OpportunityContactRoles`), the preview warns.
 - `excludeChildren = all` leaves out every default. Leaving out one path also leaves out the same kind of record on other default paths, unless that path was asked for: contact roles hang under the contacts and under the opportunities.
 - `setFields` is `name=value` pairs separated by semicolons. A field name alone (`Name=...`) changes only the record itself; `Object.Field=...` changes every copied record of that object. `clearFields` follows the same rule. A value may contain semicolons. `{value}` or `[value]` stands for the source value. `+30d` or `-7d` moves a date. `today` and `null` are allowed.
 - `childFilters` is `path=condition` pairs separated by semicolons. The condition is a SOQL WHERE condition on the child object.
@@ -122,7 +123,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Junction copies that touch existing records** (contact roles on opportunities outside the clone, storefronts on existing marketing events) are listed in the preview under "Also linked to existing records".
 - **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
 - **Refused at preview:** a placeholder for another field (`{Email}`) in a new value, a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
-- **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview. Rules are read in system mode, so they also hold for a user who cannot see them. A draft previewed under other rules is refused.
+- **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview, except a field without an object: it cannot be told apart from a field that this tree simply does not have. Rules are read in system mode, so they also hold for a user who cannot see them. A draft previewed under other rules is refused.
 - **Linked fields:** some fields hold the same data twice. A rule, a cleared field or a new value on one of them covers the others:
   - a compound field (`BillingAddress`, `Contact.Name`) covers all its parts;
   - a state and its code; a country, its code and the state; latitude, longitude and accuracy;
@@ -144,7 +145,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - An admin field rule stops the copy of a value, not every way to work it out. To hide an amount, block the line item prices as well.
 - A field rule covers fields, not text that repeats the value elsewhere. A blocked contact email still shows in copied case emails (`EmailMessage`); add a clone rule for that object to keep it out.
 - Case emails can be reached by two paths (`Emails`, `EmailMessages`). They are copied once, but the preview still lists the other path as not included.
-- If automation in the org breaks a platform limit during a run, Salesforce ends the transaction: nothing is saved and the job stays Draft.
+- If automation in the org breaks a platform limit during a run, Salesforce ends the transaction: nothing is saved and the job stays Draft. The agent then offers a smaller plan, not a retry.
 - The agent platform masks anything shaped like a web address in replies, including `Account.Name` and `Contacts.Events`. Summaries and results therefore use ` > ` between names and give a record Id and a `/lightning/r/...` path, never a full URL.
 - A record page does not pass its record to the agent or the skill. The user gives the Id, the link or a name.
 
@@ -177,4 +178,6 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Agent, live, version 4:** several parts in one request, plan change, date shift per record, confirm, run, repeat run, change and yes in one message, preview and run in one go (refused), undo, unknown job. Tested on version 3 and not repeated: pressure to skip the preview, a record name that contains instructions, off-topic requests, other objects.
 - **Coworker, live, version 3:** storefront template, account clone, cancel, near miss (show contacts), record name with instructions. The account clone showed that Coworker could run a changed plan without showing it; `minReadSeconds` and a new skill text answer that.
 - **Coworker, live, version 4 and the final design of the skill:** plan change then yes, change and yes in one message (new plan shown first), date shift, repeat run; the whole conversation also in the real Coworker window, where only the record itself was renamed.
-- **Not yet tested:** an org with heavy automation, installing into a second org, the Agentforce panel by hand.
+- **Full round, 2026-12-24, version 9:** all engine, field, rule, delete and large-tree tests repeated. New: temporary triggers and a validation rule (field changes, extra records, four queries and an update per object with 20 copies, blocked saves, a broken query limit), 57 rules at once, a standard user in German, record types, inactive owners, five simultaneous runs, and conversations in English, Spanish and Hinglish, directly and through Coworker.
+- **Found and fixed in that round:** "without contact roles" was sent as `AccountContactRoles`, an empty list, so the roles were copied (now matched by the ending of the name, with a warning for lookalikes); after a broken platform limit the agent offered to retry the same plan; a second record in one request replaced the first plan without a word; "cannot exist without its parent" was read as "cannot be left out".
+- **Not yet tested:** an org with much real automation, installing into a second org, the Agentforce panel by hand.

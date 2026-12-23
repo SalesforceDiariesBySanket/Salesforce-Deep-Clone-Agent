@@ -392,6 +392,12 @@ public with sharing class DeepClonePlan {
             Schema.SObjectType t = objectAt(rootInfo.token, p);
             if (t != null) { unwantedObjects.add(t.getDescribe().getName()); }
         }
+        // People say "contact roles", not OpportunityContactRoles: a name the record itself does not have
+        // leaves out every default list whose name ends with it.
+        Map<String, String> endings = new Map<String, String>();
+        for (String p : exclude) {
+            if (!p.contains('.') && p.length() > 4 && !hasRelationship(rootInfo, p)) { endings.put(ending(p), p); }
+        }
         Integer queriesBefore = Limits.getQueries();
         Boolean tooWide = false;
 
@@ -436,6 +442,10 @@ public with sharing class DeepClonePlan {
                         filters.put(key, filters.get(bare));
                         usedPaths.add('filter:' + bare);
                     }
+                }
+
+                for (String e : endings.keySet()) {
+                    if (ending(bare).endsWith(e) && !include.contains(key)) { exclude.add(key); usedPaths.add(endings.get(e)); }
                 }
 
                 Schema.DescribeFieldResult fd = cr.getField().getDescribe();
@@ -569,6 +579,7 @@ public with sharing class DeepClonePlan {
                     r.warnings.add('"' + show(p) + '" was to be left out, but nothing in this plan has that name.');
                 }
             }
+            warnAboutLookalikes(r);
             for (String p : filters.keySet()) {
                 if (usedPaths.contains('filter:' + p) || r.emptyPaths.contains(p) || include.contains(p)) { continue; }
                 r.errors.add('childFilters names "' + show(p) + '", which is not one of the child paths being copied.');
@@ -585,6 +596,34 @@ public with sharing class DeepClonePlan {
             }
         }
         return r;
+    }
+
+    /** The last part of a path without what people leave out: contacts.opportunitycontactroles -> opportunitycontactroles. */
+    private static String ending(String path) {
+        return (path.contains('.') ? path.substringAfterLast('.') : path).toLowerCase().deleteWhitespace().removeEnd('__r');
+    }
+
+    private static Boolean hasRelationship(ObjInfo i, String name) {
+        for (Schema.ChildRelationship cr : i.d.getChildRelationships()) {
+            if (cr.getRelationshipName() != null && cr.getRelationshipName().equalsIgnoreCase(name)) { return true; }
+        }
+        return false;
+    }
+
+    /** Leaving out an empty list (AccountContactRoles) while its lookalike is copied is usually a mix-up: say so. */
+    private static void warnAboutLookalikes(Resolved r) {
+        for (String p : parseList(r.request.excludeChildren)) {
+            for (Node n : r.nodes) {
+                if (n.depth == 0 || !n.byDefault || n.sourceIds.isEmpty()) { continue; }
+                String left = ending(p).reverse();
+                String copied = ending(n.path).reverse();
+                Integer same = 0;
+                while (same < left.length() && same < copied.length() && left.charAt(same) == copied.charAt(same)) { same++; }
+                if (same >= 8 && left != copied) {
+                    r.warnings.add('"' + show(p) + '" is left out, but "' + show(n.path) + '" (' + n.sourceIds.size() + ') is still copied. If the user wants those left out as well, name that path in excludeChildren.');
+                }
+            }
+        }
     }
 
     /** Salesforce makes the task of an email by itself, also for a copied email. Copying it as well would double it. */
@@ -1128,7 +1167,7 @@ public with sharing class DeepClonePlan {
                 continue;
             }
             out.add('- ' + show(n.path) + ' (' + n.objectName + '): ' + n.sourceIds.size() +
-                (n.byDefault ? ' [included by default: cannot exist without its parent]' : ' [requested]') +
+                (n.byDefault ? ' [included by default, can be left out]' : ' [requested]') +
                 (n.filter != null ? ' [filter: ' + n.filter + ']' : ''));
         }
 

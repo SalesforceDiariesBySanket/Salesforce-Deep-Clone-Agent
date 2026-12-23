@@ -55,7 +55,8 @@ Each **Clone Rule** record (Setup > Custom Metadata Types > Clone Rule > Manage 
 - **Linked fields:** a rule also covers fields that hold the same data. Blocking `BillingState` blocks its code, and blocking `BillingAddress` blocks every part of the address. The preview lists them all.
 - **Values that come back:** Salesforce can work out a blocked value again from other copied data, such as an opportunity's amount from its products. The result then names the field. To keep an amount out, block `OpportunityLineItem.UnitPrice` as well.
 - **The same data elsewhere:** a field rule doesn't search other text. A blocked contact email still shows in copied case emails, so block the `EmailMessage` object as well.
-- **Typing mistakes:** a name that doesn't exist gives a warning in the preview, and that rule does nothing until you correct it.
+- **Typing mistakes:** a rule with a wrong name does nothing until you correct it. If the rule names an object, the preview warns you. A field on its own gives **no** warning when it is misspelled, so preview one record that has the field and check that it is listed under the admin rules.
+- **Clean-up:** the preview shows these warnings to everyone who clones, so fix or delete broken rules.
 
 ## Known limits
 
@@ -74,6 +75,8 @@ Each **Clone Rule** record (Setup > Custom Metadata Types > Clone Rule > Manage 
 | "An admin changed the rules for what may be copied since…" | Ask for a new preview. |
 | "was previewed only seconds ago" | Read the plan, then confirm again. |
 | "Saving … failed, so nothing was copied" | A required field, validation rule or trigger blocked it. The agent suggests one change to the plan. |
+| "Too many SOQL queries" or "CPU time limit" | The automation in your org does too much work for this many records at once. Nothing was copied. Leave out some related lists or make fewer copies. Trying the same plan again fails again. |
+| "this ID value isn't valid for the user" with `RecordTypeId` | You may not use the record type of the source. Say "leave the record type empty" or name one you can use. |
 | "larger than the limit of 500 records" | Leave something out, add a filter, or raise `maxRecords`. |
 | Coworker answers without using the skill | Check that the skill is in your My Skills, and use the words "deep clone". |
 | Coworker says the agent isn't in the catalog | Check that the agent is active and that you have the `Deep_Clone_User` permission set. |
@@ -95,7 +98,15 @@ Tested on 23 December 2026 in one Developer Edition org:
 - About 25 malformed or hostile requests, including a record name that contained instructions.
 - The full conversation in Coworker, shown in the screenshots.
 
-**Not tested:** installing into a second org, an org with many triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
+Tested again on 24 December 2026, with most of the points above repeated and these added:
+
+- Temporary triggers and a validation rule on four objects: automation that changes fields, adds records, runs extra queries, blocks the save, or breaks a Salesforce limit. The clone worked, or it failed with a clear reason and copied nothing.
+- 57 rules at once, most of them badly written.
+- A standard user with another language, a record type they may not use, and records of an inactive owner.
+- Five simultaneous runs of one job, which made one copy.
+- Requests in English, Spanish and Hinglish, with typing mistakes, and requests for two records at once.
+
+**Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
 
 ## What's in this repository
 
