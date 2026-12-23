@@ -112,6 +112,14 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
 - **Refused at preview:** a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
 - **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview. A saved draft keeps the rules it was previewed with.
+- **Linked fields:** some fields hold the same data twice. A rule, a cleared field or a new value on one of them covers the others:
+  - a compound field (`BillingAddress`, `Contact.Name`) covers all its parts;
+  - a state and its code; a country, its code and the state; latitude, longitude and accuracy;
+  - an event's start, end, date and duration;
+  - a line item's product and price book entry, total price and unit price;
+  - an order's account and contract (a blocked or cleared account only).
+- **Values worked out again:** Salesforce can rebuild a blocked value from other copied data (an opportunity amount from its line items, a case account from its contact). After the save the clone compares the blocked fields with the source and names the ones that came back. A rule on a field Salesforce fills in by itself (a formula, `ExpectedRevenue`) has no effect and gives a warning in the preview.
+- **Names in field rules:** the object (`Event.StartDateTime`) or its related list (`Events.StartDateTime`).
 - **Data.com ID** (`Jigsaw`) is never copied, because it must be unique. The preview does not mention it.
 - **Owner:** kept, unless the owner is an inactive user. Then the copy is owned by the running user, with a warning.
 - **Known object quirks handled:** `Opportunity.ContactId` is not sent (the platform would add a second primary contact role); a line item's `TotalPrice` is not sent; direct account-contact relations, recurring activities and person-account contacts are filtered out.
@@ -122,6 +130,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - Synchronous only. A tree over `maxRecords` is refused at preview. A 492-record tree ran in under 2 seconds with about 0.5 s of CPU in an org with almost no automation; an org with heavy triggers needs its own measurement.
 - No undo action. `Clone_Job__c.Created_Ids__c` holds every created Id, newest level last, so a clone can be removed by deleting those Ids in reverse.
 - Custom fields and links the user cannot set are listed as not copied. Other standard fields the user cannot set are not listed.
+- An admin field rule stops the copy of a value, not every way to work it out. To hide an amount, block the line item prices as well.
 - If automation in the org breaks a platform limit during a run, Salesforce ends the transaction: nothing is saved and the job stays Draft.
 - The agent platform masks anything shaped like a web address in replies, including `Account.Name` and `Contacts.Events`. Summaries and results therefore use ` > ` between names and give a record Id and a `/lightning/r/...` path, never a full URL.
 - A record page does not pass its record to the agent or the skill. The user gives the Id, the link or a name.
@@ -140,8 +149,10 @@ The confirmation itself is the model's reading of the user's message. When the r
 ## Tested (2026-12-23)
 
 - **Engine, rolled back:** storefront, account, opportunity, case, menu and event trees; children into an existing record; 1, 2 and 20 copies; a 492-record tree; failure and rollback; expired, changed, unknown and repeated jobs; about 25 malformed or hostile plans.
-- **Field by field:** 23 objects, every readable field, on real records and on records with every field filled that accepted a test value. Of 995 values in copied fields, 993 were identical; the other 2 were Contract > Status (Activated to Draft), as designed. Country and state fields mostly did not accept the test values.
-- **Admin rules:** 13 cases, rolled back (blocked objects and fields, nested children, required fields, date shifts, typing mistakes, the parent link), and two agent conversations, one with a user who insisted.
+- **Field by field:** 23 objects, every readable field, on real records and on records with every field filled that accepted a test value. Of 995 values in copied fields, 993 were identical; the other 2 were Contract > Status (Activated to Draft), as designed.
+- **Admin rules, every field:** each copied field on 22 objects blocked alone, 473 cases, rolled back. 36 had no source value to test and 31 were refused in the preview because the field is required. In 379 the value did not arrive. In 20 the copy got the same default as the source (such as `false`, or status New). In 3 Salesforce filled the value in and the clone said so. In 4 the save failed with a message naming the rule, and nothing was copied. The first round of this test found the linked fields above: rules on them had let the value through.
+- **Admin rules, combinations:** 13 rule cases and 21 mixed cases, rolled back (blocked objects and fields, nested children, date shifts, typing mistakes, several copies, an existing target record, links inside the tree, both lists together, addresses, event dates, line item prices), and four agent conversations with a local copy of the agent, two with a user who insisted.
+- **Linked fields, live:** "leave the billing address empty and move the events a week later", directly and through Coworker, checked on the records.
 - **Standard user:** copies only with their own access, and cannot run another user's job.
 - **Race, live:** three simultaneous runs of one job created one copy.
 - **Agent, live, version 4:** several parts in one request, plan change, date shift per record, confirm, run, repeat run, change and yes in one message, preview and run in one go (refused), undo, unknown job. Tested on version 3 and not repeated: pressure to skip the preview, a record name that contains instructions, off-topic requests, other objects.

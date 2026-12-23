@@ -137,6 +137,94 @@ public with sharing class DeepClonePlan {
         return objectName.equalsIgnoreCase('Contract') || objectName.equalsIgnoreCase('Order');
     }
 
+    /**
+     * Fields that hold the same data twice: field -> the fields a new value for it replaces.
+     * State/Country and their codes follow the same idea for every address, see replacedBy.
+     */
+    private static final Map<String, Set<String>> LINE_ITEM = new Map<String, Set<String>>{
+        'pricebookentryid' => new Set<String>{ 'product2id' },
+        'product2id' => new Set<String>{ 'pricebookentryid' },
+        'totalprice' => new Set<String>{ 'unitprice' }
+    };
+    private static final Map<String, Map<String, Set<String>>> SAME_DATA = new Map<String, Map<String, Set<String>>>{
+        'opportunitylineitem' => LINE_ITEM,
+        'quotelineitem' => LINE_ITEM,
+        'orderitem' => LINE_ITEM,
+        'event' => new Map<String, Set<String>>{
+            'startdatetime' => new Set<String>{ 'activitydate', 'activitydatetime', 'enddatetime' },
+            'activitydatetime' => new Set<String>{ 'activitydate', 'startdatetime', 'enddatetime' },
+            'activitydate' => new Set<String>{ 'startdatetime', 'activitydatetime', 'enddatetime' },
+            'enddatetime' => new Set<String>{ 'durationinminutes' },
+            'durationinminutes' => new Set<String>{ 'enddatetime' }
+        }
+    };
+    /** Needed on every save, although the schema does not say so. */
+    private static final Set<String> NEEDED = new Set<String>{
+        'opportunitylineitem.pricebookentryid', 'opportunitylineitem.unitprice', 'quotelineitem.pricebookentryid',
+        'quotelineitem.unitprice', 'orderitem.pricebookentryid', 'orderitem.unitprice',
+        'event.startdatetime', 'event.durationinminutes'
+    };
+    private static final Pattern PLACE = Pattern.compile('(.*?)(state|country)(code)?(__s)?');
+    private static final Pattern POINT = Pattern.compile('(.*?)(latitude|longitude)(__s)?');
+
+    /** True when a new record cannot be saved without a value for this field. */
+    private static Boolean isRequired(String objectKey, Schema.DescribeFieldResult fd) {
+        return (!fd.isNillable() && !hasDefault(fd)) || NEEDED.contains(objectKey + '.' + fd.getName().toLowerCase());
+    }
+
+    /** True when one of these new values also fills this field (a duration follows from an end). */
+    private static Boolean isGiven(ObjInfo i, Map<String, String> sets, String f) {
+        if (sets == null) { return false; }
+        for (String s : sets.keySet()) {
+            if (s == f || (!s.contains('country') && replacedBy(i, s).contains(f))) { return true; }
+        }
+        return false;
+    }
+
+    /** The fields whose source value no longer fits once this field gets a new value. */
+    public static Set<String> replacedBy(ObjInfo i, String f) {
+        Set<String> out = new Set<String>();
+        Map<String, Set<String>> pairs = SAME_DATA.get(i.name.toLowerCase());
+        if (pairs != null && pairs.containsKey(f)) { out.addAll(pairs.get(f)); }
+        Matcher m = PLACE.matcher(f);
+        if (m.matches()) {
+            String tail = m.group(4) == null ? '' : m.group(4);
+            out.add(m.group(1) + m.group(2) + (m.group(3) == null ? 'code' : '') + tail);
+            // Another country: the old state is not one of its states.
+            if (m.group(2) == 'country') { out.addAll(new List<String>{ m.group(1) + 'state' + tail, m.group(1) + 'statecode' + tail }); }
+        }
+        return out;
+    }
+
+    /**
+     * Every field to leave out so that the value of this one does not arrive another way: the
+     * field itself, the parts of a compound field (Name, BillingAddress), and the fields that
+     * hold the same data or cannot be saved without it. Empty when it cannot be left out.
+     */
+    private static Set<String> withLinked(ObjInfo i, String field) {
+        Set<String> seen = new Set<String>();
+        List<String> todo = new List<String>{ field };
+        while (!todo.isEmpty()) {
+            String f = todo.remove(0);
+            if (seen.contains(f)) { continue; }
+            seen.add(f);
+            todo.addAll(new List<String>(replacedBy(i, f)));
+            for (String part : i.settable.keySet()) {
+                if (f.equalsIgnoreCase(i.settable.get(part).getCompoundFieldName())) { todo.add(part); }
+            }
+            Matcher point = POINT.matcher(f);
+            if (point.matches()) {
+                for (String part : new List<String>{ 'latitude', 'longitude', 'geocodeaccuracy' }) {
+                    todo.add(point.group(1) + part + (point.group(3) == null ? '' : point.group(3)));
+                }
+            }
+            // An order without an account takes the account of its contract.
+            if (f == 'accountid' && i.name == 'Order') { todo.add('contractid'); }
+        }
+        seen.retainAll(i.settable.keySet());
+        return seen;
+    }
+
     /** True when Salesforce fills the field by itself if a new record does not mention it. */
     public static Boolean hasDefault(Schema.DescribeFieldResult fd) {
         if (fd.isDefaultedOnCreate()) { return true; }
@@ -702,22 +790,35 @@ public with sharing class DeepClonePlan {
         resolveNeverFields(r, objectsInTree);
 
         for (String item : parseList(r.request.clearFields)) {
-            String obj = item.contains('.') ? item.substringBefore('.') : ROOT;
-            String fld = item.contains('.') ? item.substringAfter('.') : item;
+            String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
+            String fld = item.contains('.') ? item.substringAfterLast('.') : item;
+            // A whole address or name: clear its parts.
+            ObjInfo i = obj == ROOT || objectsInTree.contains(obj) ? info(obj == ROOT ? r.rootObject : obj) : null;
+            Set<String> parts = i == null || i.settable.containsKey(fld) ? new Set<String>() : withLinked(i, fld);
+            if (!parts.isEmpty() && !(obj == ROOT && r.targetParentId != null)) {
+                if (!r.clearByObject.containsKey(obj)) { r.clearByObject.put(obj, new Set<String>()); }
+                r.clearByObject.get(obj).addAll(parts);
+                for (String part : parts) {
+                    if (isRequired(i.name.toLowerCase(), i.settable.get(part))) {
+                        r.errors.add('clearFields: ' + ruleName(r, obj, i.settable.get(part)) + ' is required, so it cannot be left out. Give it a value with setFields.');
+                    }
+                }
+                continue;
+            }
             Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'clearFields', obj, fld);
             if (fd == null) { continue; }
-            if (!fd.isNillable() && !hasDefault(fd)) {
+            if (isRequired(obj == ROOT ? r.rootObject.toLowerCase() : obj, fd)) {
                 r.errors.add('clearFields: ' + ruleName(r, obj, fd) + ' is required, so it cannot be left out. Give it a value with setFields.');
                 continue;
             }
             if (!r.clearByObject.containsKey(obj)) { r.clearByObject.put(obj, new Set<String>()); }
-            r.clearByObject.get(obj).add(fld);
+            r.clearByObject.get(obj).addAll(withLinked(info(obj == ROOT ? r.rootObject : obj), fld));
         }
 
         Map<String, String> sets = parsePairs(r.request.setFields, 'setFields', r.errors);
         for (String item : sets.keySet()) {
-            String obj = item.contains('.') ? item.substringBefore('.') : ROOT;
-            String fld = item.contains('.') ? item.substringAfter('.') : item;
+            String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
+            String fld = item.contains('.') ? item.substringAfterLast('.') : item;
             Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'setFields', obj, fld);
             if (fd == null) { continue; }
             String raw = sets.get(item);
@@ -736,6 +837,15 @@ public with sharing class DeepClonePlan {
         requireNeverFields(r);
     }
 
+    /** The object a field rule is about. The name of its related list (Events) works as well. */
+    private static String objectKey(Resolved r, Set<String> objectsInTree, String name) {
+        if (objectsInTree.contains(name)) { return name; }
+        for (Node n : r.nodes) {
+            if (n.depth > 0 && ('.' + n.path.toLowerCase()).endsWith('.' + name)) { return n.objectName.toLowerCase(); }
+        }
+        return name;
+    }
+
     /** neverCopyFields: Object.Field for one object, a field name alone for every object. */
     private static void resolveNeverFields(Resolved r, Set<String> objectsInTree) {
         for (String item : parseList(r.request.neverCopyFields)) {
@@ -751,9 +861,16 @@ public with sharing class DeepClonePlan {
                     if (obj != null) { r.warnings.add('The admin list of fields never to copy names "' + show(item) + '", but that field does not exist.'); }
                     continue;
                 }
-                if (!i.settable.containsKey(fld)) { continue; }
+                Set<String> fields = withLinked(i, fld);
+                if (fields.isEmpty()) {
+                    Schema.DescribeFieldResult fd = i.d.fields.getMap().get(fld).getDescribe();
+                    if (fd.isAccessible() && !fd.isAutoNumber() && !AUDIT_FIELDS.contains(fld)) {
+                        r.warnings.add('The admin list of fields never to copy names ' + i.name + ' > ' + fd.getName() + ', which Salesforce fills in by itself. The rule has no effect: name the fields its value comes from instead.');
+                    }
+                    continue;
+                }
                 if (!r.neverByObject.containsKey(o)) { r.neverByObject.put(o, new Set<String>()); }
-                r.neverByObject.get(o).add(fld);
+                r.neverByObject.get(o).addAll(fields);
             }
         }
     }
@@ -766,9 +883,9 @@ public with sharing class DeepClonePlan {
             if ((n.depth == 0 && r.targetParentId != null) || n.sourceIds.isEmpty() || !r.neverByObject.containsKey(o)) { continue; }
             for (String f : r.neverByObject.get(o)) {
                 Schema.DescribeFieldResult fd = info(o).settable.get(f);
-                Boolean given = (r.setByObject.containsKey(o) && r.setByObject.get(o).containsKey(f)) ||
-                    (n.depth == 0 && r.setByObject.containsKey(ROOT) && r.setByObject.get(ROOT).containsKey(f));
-                if (given || fd.isNillable() || hasDefault(fd) || fd.getName() == n.parentField || told.contains(o + '.' + f)) { continue; }
+                Boolean given = isGiven(info(o), r.setByObject.get(o), f) ||
+                    (n.depth == 0 && isGiven(info(o), r.setByObject.get(ROOT), f));
+                if (given || !isRequired(o, fd) || fd.getName() == n.parentField || told.contains(o + '.' + f)) { continue; }
                 told.add(o + '.' + f);
                 r.errors.add(info(o).name + ' > ' + fd.getName() + ' is required, but an admin rule never copies its value. Give it a new value with setFields.');
             }
@@ -963,7 +1080,7 @@ public with sharing class DeepClonePlan {
             ruleLines(r, key, i, i.name + (c > 1 ? ' (all ' + c + ')' : ''), fieldLines);
             Map<String, String> sets = r.setByObject.get(key);
             if (startsAsDraft(i.name) && (sets == null || !sets.containsKey('status'))) {
-                fieldLines.add('- ' + i.name + ' > Status: copies start as a draft, because Salesforce does not allow creating an activated ' + i.d.getLabel().toLowerCase());
+                fieldLines.add('- ' + i.name + ' > Status: copies start as a draft (Salesforce itself cannot create an activated ' + i.d.getLabel().toLowerCase() + ')');
             }
             List<String> auto = new List<String>();
             for (String f : i.autoCleared) {
@@ -1015,14 +1132,21 @@ public with sharing class DeepClonePlan {
 
     private static void ruleLines(Resolved r, String key, ObjInfo i, String who, List<String> lines) {
         Map<String, String> sets = r.setByObject.get(key);
+        Set<String> clears = r.clearByObject.get(key);
         if (sets != null) {
             for (String f : sets.keySet()) {
                 lines.add('- ' + who + ' > ' + i.settable.get(f).getName() + ' is set to: ' + sets.get(f));
+                for (String old : replacedBy(i, f)) {
+                    if (f.contains('country') && old.contains('state') && i.settable.containsKey(old) && (clears == null || !clears.contains(old)) &&
+                        !sets.containsKey(old) && !sets.containsKey(old.contains('statecode') ? old.replace('statecode', 'state') : old.replace('state', 'statecode'))) {
+                        lines.add('- ' + who + ' > ' + i.settable.get(old).getName() + ' is not copied, because the country changes');
+                    }
+                }
             }
         }
-        Set<String> clears = r.clearByObject.get(key);
         if (clears != null) {
             for (String f : clears) {
+                if (sets != null && sets.containsKey(f)) { continue; }
                 Schema.DescribeFieldResult fd = i.settable.get(f);
                 lines.add('- ' + who + ' > ' + fd.getName() + (hasDefault(fd) ?
                     ' is not copied (requested); Salesforce gives it its default value' : ' is left empty (requested)'));
@@ -1091,7 +1215,7 @@ public with sharing class DeepClonePlan {
     }
 
     private static String unshow(String text) {
-        return text == null ? null : text.replaceAll('\\s*>\\s*', '.');
+        return text == null ? null : text.replaceAll('\\s*[.>]\\s*', '.');
     }
 
     /** First token that is a real record Id, so a pasted Lightning URL works too. */

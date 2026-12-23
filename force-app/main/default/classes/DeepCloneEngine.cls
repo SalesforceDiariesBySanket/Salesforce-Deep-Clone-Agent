@@ -30,6 +30,13 @@ public with sharing class DeepCloneEngine {
         Id sourceRef;
     }
 
+    /** Copies with an admin field rule, to look at once everything is saved. */
+    private class NeverCheck {
+        String objectName;
+        List<String> fields = new List<String>();
+        Map<Id, SObject> sourceByCopy = new Map<Id, SObject>();
+    }
+
     /**
      * Fields that must not be sent on create.
      *   Opportunity.ContactId makes the platform add a primary contact role by itself, which
@@ -55,6 +62,7 @@ public with sharing class DeepCloneEngine {
             deferred.add(new List<Deferred>());
         }
         Set<String> warned = new Set<String>();
+        List<NeverCheck> checks = new List<NeverCheck>();
 
         for (DeepClonePlan.Node n : r.nodes) {
             if (n.depth == 0 && r.targetParentId != null) {
@@ -77,7 +85,9 @@ public with sharing class DeepCloneEngine {
                 if (r.setByObject.containsKey(rule)) { sets.putAll(r.setByObject.get(rule)); }
             }
             if (r.neverByObject.containsKey(key)) { clears.addAll(r.neverByObject.get(key)); }
-            Set<String> dropped = DROP_FIELDS.containsKey(key) ? DROP_FIELDS.get(key) : new Set<String>();
+            Set<String> dropped = new Set<String>();
+            if (DROP_FIELDS.containsKey(key)) { dropped.addAll(DROP_FIELDS.get(key)); }
+            for (String f : sets.keySet()) { dropped.addAll(DeepClonePlan.replacedBy(info, f)); }
             Boolean personAccounts = key == 'account' && info.hasPersonAccounts;
             Boolean draftOnly = DeepClonePlan.startsAsDraft(n.objectName) && !sets.containsKey('status') && !clears.contains('status');
 
@@ -164,7 +174,7 @@ public with sharing class DeepCloneEngine {
             try {
                 Database.insert(fresh, opts, AccessLevel.USER_MODE);
             } catch (DmlException e) {
-                throw new CloneException(explain(n, e));
+                throw new CloneException(explain(n, e, r.neverByObject.get(key)));
             } catch (Exception e) {
                 throw new CloneException('Saving ' + n.objectName + ' records (' + label(n) + ') failed: ' + e.getMessage());
             }
@@ -174,6 +184,17 @@ public with sharing class DeepCloneEngine {
                 res.createdIds.add(fresh[i].Id);
                 if (n.depth == 0) { res.rootIds.add(fresh[i].Id); }
             }
+            if (r.neverByObject.containsKey(key)) {
+                NeverCheck check = new NeverCheck();
+                check.objectName = n.objectName;
+                for (String f : r.neverByObject.get(key)) {
+                    String name = info.settable.get(f).getName();
+                    if (selectFields.contains(name) && name != n.parentField && !sets.containsKey(f) && !dropped.contains(f) &&
+                        !DeepClonePlan.hasDefault(info.settable.get(f))) { check.fields.add(name); }
+                }
+                for (Integer i = 0; i < fresh.size(); i++) { check.sourceByCopy.put(fresh[i].Id, rows[Math.mod(i, rows.size())]); }
+                if (!check.fields.isEmpty()) { checks.add(check); }
+            }
             if (!res.counts.containsKey(n.objectName)) {
                 res.counts.put(n.objectName, 0);
                 res.objectOrder.add(n.objectName);
@@ -182,7 +203,34 @@ public with sharing class DeepCloneEngine {
         }
 
         patchDeferred(deferred, idMaps);
+        checkNever(checks, res);
         return res;
+    }
+
+    /**
+     * Salesforce or automation can work a blocked value out again (an amount from its line items,
+     * a probability from its stage). The clone cannot prevent that, so it says so.
+     */
+    private static void checkNever(List<NeverCheck> checks, Result res) {
+        Set<String> back = new Set<String>();
+        for (NeverCheck check : checks) {
+            if (Limits.getQueries() >= Limits.getLimitQueries() - 2) {
+                res.warnings.add('There was no room left to check whether Salesforce filled in values that an admin rule never copies.');
+                break;
+            }
+            Set<Id> ids = check.sourceByCopy.keySet();
+            for (SObject copy : Database.queryWithBinds('SELECT ' + String.join(check.fields, ', ') + ' FROM ' + check.objectName + ' WHERE Id IN :ids',
+                    new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE)) {
+                for (String f : check.fields) {
+                    Object v = copy.get(f);
+                    if (v != null && v == check.sourceByCopy.get(copy.Id).get(f)) { back.add(check.objectName + ' > ' + f); }
+                }
+            }
+        }
+        if (!back.isEmpty()) {
+            res.warnings.add('An admin rule never copies ' + String.join(new List<String>(back), ', ') +
+                ', but Salesforce filled in the same value again from other data in the copy. Check it.');
+        }
     }
 
     private static Map<String, String> draftStatuses = new Map<String, String>();
@@ -253,8 +301,9 @@ public with sharing class DeepCloneEngine {
             if (fd == null || fd.getType() != Schema.DisplayType.PICKLIST) { continue; }
             List<String> values = new List<String>();
             for (Schema.PicklistEntry pe : fd.getPicklistValues()) {
-                if (pe.isActive() && values.size() < 12) { values.add(pe.getValue()); }
+                if (pe.isActive()) { values.add(pe.getValue()); }
             }
+            if (values.size() > 30) { continue; }
             values_note += ' [active values of ' + f + ': ' + String.join(values, ', ') + ']';
         }
         return values_note;
@@ -265,7 +314,7 @@ public with sharing class DeepCloneEngine {
     }
 
     /** A save error in words the agent can act on: which object, which fields, which rule. */
-    private static String explain(DeepClonePlan.Node n, DmlException e) {
+    private static String explain(DeepClonePlan.Node n, DmlException e, Set<String> never) {
         List<String> parts = new List<String>();
         Set<String> seen = new Set<String>();
         for (Integer i = 0; i < e.getNumDml() && parts.size() < 5; i++) {
@@ -280,6 +329,15 @@ public with sharing class DeepCloneEngine {
             parts.add(msg);
         }
         return 'Saving ' + n.objectName + ' records (' + label(n) + ') failed, so nothing was copied. ' +
-            String.join(parts, ' | ');
+            String.join(parts, ' | ') + neverHint(n.objectName, never);
+    }
+
+    /** A blocked field can be the reason a save fails, in ways the schema does not tell beforehand. */
+    private static String neverHint(String objectName, Set<String> never) {
+        if (never == null) { return ''; }
+        List<String> names = new List<String>();
+        for (String f : never) { names.add(DeepClonePlan.info(objectName).settable.get(f).getName()); }
+        return ' | An admin rule never copies these ' + objectName + ' fields: ' + String.join(names, ', ') +
+            '. If the save needs one of them, give it a new value with setFields.';
     }
 }

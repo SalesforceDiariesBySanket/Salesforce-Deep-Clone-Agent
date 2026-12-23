@@ -137,8 +137,8 @@ Each opportunity's own close date moved by a year: 31 Dec 2026 became 31 Dec 202
 | Only some of them | "only the open opportunities" |
 | Something left out | "without the contracts" |
 | A new name | "call the copy Harborview FY27" |
-| Dates moved | "move the close dates by a year" |
-| A field reset or emptied | "set the stage to Prospecting", "clear the description" |
+| Dates moved | "move the close dates by a year", "move the events a week later" |
+| A field reset or emptied | "set the stage to Prospecting", "leave the billing address empty" |
 | Several copies | "make 3 copies" |
 | Children copied into an existing record | "copy the menus of this storefront into that one" |
 
@@ -198,14 +198,15 @@ It deletes only the records that job created. Records you added to the copy afte
 Tested on 23 December 2026 in one Developer Edition org:
 
 - Every readable field on 23 objects, compared between source and copy. Of 995 values in copied fields, 993 were identical. The other 2 were the contract status, which is intended.
-- The admin rules, in 13 cases and with a user who insisted.
+- The admin field rules, by blocking every copied field on 22 objects one at a time (473 cases). No blocked value was copied. In a few cases Salesforce filled in the same value itself, as a default or from other data.
+- The admin rules and field changes in 34 more combinations, and with a user who insisted.
 - A tree of 492 records, copied in under 2 seconds.
 - Three simultaneous runs of one job, which made one copy.
 - A standard user, who could copy only with their own access.
 - About 25 malformed or hostile requests, including a record name that contained instructions.
 - The full conversation in Coworker, shown in the screenshots.
 
-**Not tested:** most country and state fields (they rejected the test values), installing into a second org, an org with many triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](docs/AGENT_SPEC.md#tested-2026-12-23).
+**Not tested:** installing into a second org, an org with many triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). The full list is in the [agent spec](docs/AGENT_SPEC.md#tested-2026-12-23).
 
 ## Change the limits
 
@@ -231,7 +232,9 @@ with neverCopyFields = "Account.Tax_Number__c,SSN__c"
 - **Objects:** child records of these objects are left out, together with everything below them.
 - **Fields:** write `Object.Field` for one object, or a field name alone for that field on every object. The source value is never copied, but a user can still give the field a new value.
 - **Required fields:** if you block one, users must give it a value in every clone.
-- **Typing mistakes:** a name that doesn't exist gives a warning in the preview.
+- **Linked fields:** a rule also covers fields that hold the same data. Blocking `BillingState` blocks its code, and blocking `BillingAddress` blocks every part of the address. The preview lists them all.
+- **Values that come back:** Salesforce can work out a blocked value again from other copied data, such as an opportunity's amount from its products. The result then names the field. To keep an amount out, block `OpportunityLineItem.UnitPrice` as well.
+- **Typing mistakes:** a name that doesn't exist gives a warning in the preview, and that rule does nothing until you correct it.
 
 ## Known limits
 
