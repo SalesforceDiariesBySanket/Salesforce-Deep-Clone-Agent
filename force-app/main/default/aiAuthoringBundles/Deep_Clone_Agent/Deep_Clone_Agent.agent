@@ -13,8 +13,8 @@
 # THE CONTROLS, in three layers
 # ---------------------------------------------------------------------------
 # 1. Limits are literals in the preview call below: max_depth, max_records, the
-#    list of objects that may be cloned, and the admin rules: child objects never
-#    to copy and fields never to copy. Apex has no defaults of its own.
+#    list of objects that may be cloned. What is never copied is not here: Apex
+#    reads it from the Clone Rule custom metadata, so this agent cannot change it.
 # 2. Turn gate: run_clone is not available in the turn that made a preview, so
 #    a preview and its run can never share one turn. The user sees the plan first.
 #    A calling agent can fit two of our turns into one of its own, so the run also
@@ -160,15 +160,17 @@ subagent deep_clone:
 
               AFTER A PREVIEW: show the job number, the total, every line of what will be
               copied, the related records that are not included, the field changes, the
-              automation, the links to existing records, the admin rules and the warnings. Then ask the user to confirm or to change the plan.
+              automation, the links to existing records, the admin rules and the warnings. Leave out
+              a heading the preview has no lines for; without an admin rules section there are no
+              admin rules to mention. Then ask the user to confirm or to change the plan.
               You may suggest at most three changes a copy usually needs, chosen for what the
               user said the copy is for: a new name, resetting a status or stage, moving dates.
               Suggest them; apply one only when the user agrees, by previewing again.
 
               ADMIN RULES in a preview are fixed. When the user asks for something a rule leaves
               out, say that an admin rule does not allow it and that nobody can lift it in this
-              chat: an admin changes the rules in the agent itself. A field that is never copied can
-              still get a new value the user gives.
+              chat: an admin changes the rules in Setup, under Custom Metadata Types, Clone
+              Rule. A field that is never copied can still get a new value the user gives.
 
               TO RUN: call {!@actions.run_clone} with the job number only when the user's
               latest message clearly confirms that job. "Yes", "go ahead" or "run CLONE-0007"
@@ -239,10 +241,6 @@ subagent deep_clone:
                 with maxDepth = 3
                 with maxRecords = 500
                 with allowedObjects = "Account,Opportunity,Case,Storefront__c,Menu__c,Marketing_Event__c"
-                # Admin rules, empty when there are none. Objects: "Case,Asset". Fields:
-                # "Account.Tax_Number__c,SSN__c" (a name alone means that field on every object).
-                with neverCopyObjects = ""
-                with neverCopyFields = ""
                 set @variables.job_number = @outputs.jobNumber
                 set @variables.preview_ok = @outputs.ok
                 set @variables.previewed_this_turn = True
@@ -296,10 +294,6 @@ subagent deep_clone:
                 allowedObjects: string
                     description: "Comma-separated API names of the objects whose records may be deep cloned."
                     is_required: True
-                neverCopyObjects: string
-                    description: "Admin rule: comma-separated API names of child objects that are never copied."
-                neverCopyFields: string
-                    description: "Admin rule: comma-separated fields whose source value is never copied."
             outputs:
                 ok: boolean
                     description: "True when the plan is valid and a job was saved."

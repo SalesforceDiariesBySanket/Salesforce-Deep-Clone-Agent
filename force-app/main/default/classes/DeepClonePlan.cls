@@ -28,7 +28,7 @@ public with sharing class DeepClonePlan {
         public Integer maxDepth;
         public Integer maxRecords;
         public String allowedObjects;
-        /** Admin rules. The request cannot lift them. */
+        /** Admin rules, filled by loadRules. The request cannot lift them. */
         public String neverCopyObjects;
         public String neverCopyFields;
         /** Set by the preview: which records it found. The run refuses when they differ. */
@@ -326,10 +326,10 @@ public with sharing class DeepClonePlan {
         }
         Set<String> neverObjects = parseList(req.neverCopyObjects);
         for (String o : neverObjects) {
-            if (!objectExists(o)) { r.warnings.add('The admin list of objects never to copy names "' + o + '", which does not exist in this org.'); }
+            if (!objectExists(o)) { r.warnings.add('A clone rule names the object "' + o + '", which does not exist in this org.'); }
         }
         if (neverObjects.contains(r.rootObject.toLowerCase())) {
-            r.errors.add(r.rootObject + ' records are never copied: an admin rule in the agent. It cannot be lifted in a request.');
+            r.errors.add(r.rootObject + ' records are never copied: an admin rule. It cannot be lifted in a request.');
             return r;
         }
         if (!rootInfo.d.isAccessible() || !rootInfo.d.isCreateable()) {
@@ -883,26 +883,45 @@ public with sharing class DeepClonePlan {
         return name;
     }
 
+    /**
+     * Reads the active Clone Rule records (custom metadata). An object alone is never copied, a field alone
+     * is blocked on every object. System mode: the rules must also hold for a user who cannot see them.
+     */
+    public static void loadRules(Request p) {
+        List<String> objects = new List<String>();
+        List<String> fields = new List<String>();
+        for (Clone_Rule__mdt rule : [SELECT Object__c, Field__c FROM Clone_Rule__mdt WHERE Active__c = true
+                                     WITH SYSTEM_MODE ORDER BY DeveloperName]) {
+            if (String.isBlank(rule.Field__c)) {
+                objects.add(rule.Object__c);
+            } else {
+                fields.add(String.isBlank(rule.Object__c) || rule.Field__c.contains('.') ? rule.Field__c : rule.Object__c + '.' + rule.Field__c);
+            }
+        }
+        p.neverCopyObjects = String.join(objects, ',');
+        p.neverCopyFields = String.join(fields, ',');
+    }
+
     /** neverCopyFields: Object.Field for one object, a field name alone for every object. */
     private static void resolveNeverFields(Resolved r, Set<String> objectsInTree) {
         for (String item : parseList(r.request.neverCopyFields)) {
             String obj = item.contains('.') ? item.substringBefore('.') : null;
             String fld = item.contains('.') ? item.substringAfter('.') : item;
             if (obj != null && !objectsInTree.contains(obj)) {
-                if (!objectExists(obj)) { r.warnings.add('The admin list of fields never to copy names "' + show(item) + '", but there is no object "' + obj + '" in this org.'); }
+                if (!objectExists(obj)) { r.warnings.add('A clone rule names "' + show(item) + '", but there is no object "' + obj + '" in this org.'); }
                 continue;
             }
             for (String o : obj == null ? objectsInTree : new Set<String>{ obj }) {
                 ObjInfo i = info(o);
                 if (!i.d.fields.getMap().containsKey(fld)) {
-                    if (obj != null) { r.warnings.add('The admin list of fields never to copy names "' + show(item) + '", but that field does not exist.'); }
+                    if (obj != null) { r.warnings.add('A clone rule names "' + show(item) + '", but that field does not exist.'); }
                     continue;
                 }
                 Set<String> fields = withLinked(i, fld);
                 if (fields.isEmpty()) {
                     Schema.DescribeFieldResult fd = i.d.fields.getMap().get(fld).getDescribe();
                     if (fd.isAccessible() && !fd.isAutoNumber() && !AUDIT_FIELDS.contains(fld)) {
-                        r.warnings.add('The admin list of fields never to copy names ' + i.name + ' > ' + fd.getName() + ', which Salesforce fills in by itself. The rule has no effect: name the fields its value comes from instead.');
+                        r.warnings.add('A clone rule names ' + i.name + ' > ' + fd.getName() + ', which Salesforce fills in by itself. The rule has no effect: name the fields its value comes from instead.');
                     }
                     continue;
                 }
@@ -1148,7 +1167,8 @@ public with sharing class DeepClonePlan {
             }
         }
         out.add('');
-        out.add('Fields: every other field you can set is copied as it is.');
+        out.add('Fields: every other field you can set is copied as it is' +
+            (r.neverByObject.isEmpty() ? '.' : ', except the fields under Admin rules, which are NOT copied.'));
         out.addAll(fieldLines);
 
         List<String> adminLines = new List<String>();
@@ -1156,7 +1176,7 @@ public with sharing class DeepClonePlan {
         for (String o : r.neverByObject.keySet()) {
             List<String> names = new List<String>();
             for (String f : r.neverByObject.get(o)) { names.add(info(o).settable.get(f).getName()); }
-            adminLines.add('- ' + info(o).name + ': source value never copied: ' + String.join(names, ', '));
+            adminLines.add('- ' + info(o).name + ': NOT copied, fixed by an admin: ' + String.join(names, ', '));
         }
         if (!adminLines.isEmpty()) {
             out.add('');

@@ -95,7 +95,7 @@ The last three come from the demo org. Replace them with your own objects, or re
 **3. Deploy the code**
 
 ```bash
-sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts
+sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/customMetadata
 ```
 
 **4. Turn on the agent**
@@ -176,26 +176,39 @@ It deletes the records that job created. Anything you added to the copy yourself
 
 An admin can block objects and fields. Nobody can get around these rules in the chat, and the plan shows what they left out.
 
-In the same [agent file](force-app/main/default/aiAuthoringBundles/Deep_Clone_Agent/Deep_Clone_Agent.agent), fill in these two lines. Both are empty to start with.
+Each rule is one record in Setup. You don't need to change the agent or any code.
 
-```
-with neverCopyObjects = "Case,Asset"
-with neverCopyFields = "Account.AnnualRevenue,Contact.Email"
-```
+1. In **Setup**, search for **Custom Metadata Types**. Next to **Clone Rule**, click **Manage Records**.
+2. Click **New**. Fill in the object, the field, or both, and give the rule a name.
+3. Save. The rule works at once.
 
-Then repeat step 4 of the setup. Two things to know first:
+| To block | Object | Field |
+|---|---|---|
+| All assets | `Asset` | *(empty)* |
+| The revenue of accounts | `Account` | `AnnualRevenue` |
+| The email field on every object | *(empty)* | `Email` |
+
+Use API names, such as `Tax_Number__c`. To pause a rule, untick **Active**.
+
+![The three example rules in Setup, switched on](docs/images/9-clone-rules.png)
+
+These three examples come with the setup, but they are switched **off**. Nothing is blocked until you tick **Active** or add your own rule. With them on, a plan looks like this:
+
+![A plan that names the blocked email, revenue and assets](docs/images/10-rules-in-plan.png)
+
+Two things to know first:
 
 - If you block a field that Salesforce requires, people must type a new value for it in every copy.
 - Blocking a field doesn't hide the same information elsewhere. A blocked email address still shows in copied case emails, unless you block `EmailMessage` too.
 
-More examples are in the [reference](docs/REFERENCE.md#admin-rules).
+More in the [reference](docs/REFERENCE.md#admin-rules).
 
 ## If something goes wrong
 
 | You see | Do this |
 |---|---|
 | "is not on the list of objects that may be deep cloned" | Add the object in step 2 of the setup, then repeat step 4 |
-| "The records to copy have changed since…" | Ask for a new plan |
+| "The records to copy have changed since…" or "An admin changed the rules…" | Ask for a new plan |
 | "Saving … failed, so nothing was copied" | Read the reason. The agent suggests a change to the plan |
 | Coworker answers without using the skill | Check that it's in your My Skills, and use the words "deep clone" |
 

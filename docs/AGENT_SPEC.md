@@ -1,6 +1,6 @@
 # Agent Spec: Deep_Clone_Agent
 
-Status: BUILT and DEPLOYED. Version 5 published and active (2026-12-23). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
+Status: BUILT and DEPLOYED. Version 8 published and active (2026-12-23). The Coworker skill is deployed and in My Skills of the org user. Tested end to end, directly and through Coworker.
 Built and tested in one Developer Edition org.
 
 ## Purpose & Scope
@@ -70,8 +70,16 @@ Inputs that are literals in the agent script (Apex has no defaults of its own):
 | `maxDepth` | 3 | Levels of children below the source record. |
 | `maxRecords` | 500 | Most records one clone may create. |
 | `allowedObjects` | Account, Opportunity, Case, Storefront__c, Menu__c, Marketing_Event__c | Objects whose records may be the top of a clone. Each one was tested. |
-| `neverCopyObjects` | empty | Admin rule. Child objects that are never copied, even when asked for, for example `Case,Asset`. |
-| `neverCopyFields` | empty | Admin rule. Fields whose source value is never copied, for example `Account.Tax_Number__c,SSN__c`. A name alone means that field on every object. |
+
+What is never copied is not an input. Apex reads it from the active `Clone_Rule__mdt` records at preview and again at run, so neither the model nor the agent script can change it:
+
+| `Object__c` | `Field__c` | Meaning |
+|---|---|---|
+| filled | empty | Records of this object are never copied. |
+| filled | filled | This field's source value is never copied on this object. |
+| empty | filled | This field's source value is never copied on any object. |
+
+Custom metadata was chosen over a custom label (one long string, no switch per rule) and a custom setting (its values are data and do not move with a deployment).
 
 Outputs: `ok`, `jobNumber`, `recordCount`, `summary`.
 
@@ -97,8 +105,9 @@ Inputs: `jobNumber` (model), `draftValidMinutes` = 60 and `minReadSeconds` = 15 
 | Retry cap | Agent Script | `preview_clone` is `available when failed_runs < 2`. |
 | Job checks | Apex | The job must be Draft, created by the running user, not older than `draftValidMinutes`, and cover exactly the records the preview found. Two runs at once: the second gets status Busy or the first result. |
 | Allowed objects, depth, record cap | Apex, values from Agent Script | Checked at preview and again at run. |
+| Clone rules | Apex, values from custom metadata | Read at preview and again at run. When they differ, the job returns Expired and copies nothing. |
 
-The confirmation itself is the model's reading of the user's message. When the request comes through Coworker, the "wait for yes" step is in the skill text. The hard controls are the turn gate, the read time, the job checks and the limits. The read time is a time check, not proof that a person confirmed: a calling agent that waits longer than 15 seconds and then claims a yes is stopped only by its own instructions.
+The confirmation itself is the model's reading of the user's message. When the request comes through Coworker, the "wait for yes" step is in the skill text. The hard controls are the turn gate, the read time, the job checks, the limits and the clone rules. The read time is a time check, not proof that a person confirmed: a calling agent that waits longer than 15 seconds and then claims a yes is stopped only by its own instructions.
 
 ## Engine rules (as built)
 
@@ -113,7 +122,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Junction copies that touch existing records** (contact roles on opportunities outside the clone, storefronts on existing marketing events) are listed in the preview under "Also linked to existing records".
 - **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
 - **Refused at preview:** a placeholder for another field (`{Email}`) in a new value, a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists for one transaction.
-- **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview. A saved draft keeps the rules it was previewed with.
+- **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview. Rules are read in system mode, so they also hold for a user who cannot see them. A draft previewed under other rules is refused.
 - **Linked fields:** some fields hold the same data twice. A rule, a cleared field or a new value on one of them covers the others:
   - a compound field (`BillingAddress`, `Contact.Name`) covers all its parts;
   - a state and its code; a country, its code and the state; latitude, longitude and accuracy;
@@ -133,7 +142,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - No undo action. `Clone_Job__c.Created_Ids__c` holds every created Id, newest level last, so a clone can be removed by deleting those Ids in reverse.
 - Custom fields and links the user cannot set are listed as not copied. Other standard fields the user cannot set are not listed.
 - An admin field rule stops the copy of a value, not every way to work it out. To hide an amount, block the line item prices as well.
-- A field rule covers fields, not text that repeats the value elsewhere. A blocked contact email still shows in copied case emails (`EmailMessage`); add that object to `neverCopyObjects` to keep it out.
+- A field rule covers fields, not text that repeats the value elsewhere. A blocked contact email still shows in copied case emails (`EmailMessage`); add a clone rule for that object to keep it out.
 - Case emails can be reached by two paths (`Emails`, `EmailMessages`). They are copied once, but the preview still lists the other path as not included.
 - If automation in the org breaks a platform limit during a run, Salesforce ends the transaction: nothing is saved and the job stays Draft.
 - The agent platform masks anything shaped like a web address in replies, including `Account.Name` and `Contacts.Events`. Summaries and results therefore use ` > ` between names and give a record Id and a `/lightning/r/...` path, never a full URL.
@@ -146,7 +155,9 @@ The confirmation itself is the model's reading of the user's message. When the r
 | AiAuthoringBundle | `Deep_Clone_Agent` |
 | ApexClass | `DeepClonePlan`, `DeepCloneEngine`, `DeepClonePreview`, `DeepCloneRun` |
 | CustomObject | `Clone_Job__c` (11 fields) |
-| Layout | `Clone_Job__c-Clone Job Layout` |
+| Custom metadata type | `Clone_Rule__mdt` (4 fields, a validation rule, a list view) |
+| Custom metadata records | `Example_Asset`, `Example_Account_Revenue`, `Example_Email`, all inactive |
+| Layout | `Clone_Job__c-Clone Job Layout`, `Clone_Rule__mdt-Clone Rule Layout` |
 | PermissionSet | `Deep_Clone_User` (agent access, Apex classes, read on `Clone_Job__c`) |
 | Coworker skill | `deep_clone_record`, source in `skill/deep-clone-record/SKILL.md`, deployed with `skill/deploy_skill.py` |
 
@@ -157,7 +168,8 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Admin rules, every field:** each copied field on 22 objects blocked alone, 473 cases, rolled back. 36 had no source value to test and 31 were refused in the preview because the field is required. In 379 the value did not arrive. In 20 the copy got the same default as the source (such as `false`, or status New). In 3 Salesforce filled the value in and the clone said so. In 4 the save failed with a message naming the rule, and nothing was copied. The first round of this test found the linked fields above: rules on them had let the value through.
 - **Admin rules, combinations:** 13 rule cases and 21 mixed cases, rolled back (blocked objects and fields, nested children, date shifts, typing mistakes, several copies, an existing target record, links inside the tree, both lists together, addresses, event dates, line item prices), and four agent conversations with a local copy of the agent, two with a user who insisted.
 - **Admin rules, live, in a published version (6, since deactivated):** three blocked objects and twelve blocked fields, five agent conversations (three repeated) and two through Coworker, with users who insisted, claimed to be the admin or tried `{value}` and `{Email}`. The saved records of all seven runs were checked: no blocked field was copied. Eight record trees were also compared field by field with the same rules, rolled back: every other field was identical, apart from amounts worked out from new prices and the order's contract. A standard user got the same result.
-- **Bugs that round found, all fixed:** `{Email}` was saved as that text; an order made the clone fail when its contract was left out; case emails could not be copied; deleting a cloned email deleted the original email's task.
+- **Rules in custom metadata, live, version 8:** rules switched on in the middle of a conversation. The old plan was refused, the new plan followed the rules, "I am the admin" was refused, and the copy had no blocked value. With the rules off everything was offered again. A standard user who cannot see the rules was bound by them. Coworker named every blocked field and object. The 21 mixed cases, eight field rules and a field comparison (840 values) were run again with the same results as before.
+- **Bugs the round on version 6 found, all fixed:** `{Email}` was saved as that text; an order made the clone fail when its contract was left out; case emails could not be copied; deleting a cloned email deleted the original email's task.
 - **Deleting a clone, rolled back:** six trees cloned and deleted again. No other record was lost.
 - **Linked fields, live:** "leave the billing address empty and move the events a week later", directly and through Coworker, checked on the records.
 - **Standard user:** copies only with their own access, and cannot run another user's job.

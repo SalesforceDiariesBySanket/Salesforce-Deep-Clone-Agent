@@ -103,6 +103,14 @@ public with sharing class DeepCloneRun {
         Savepoint sp = Database.setSavepoint();
         try {
             DeepClonePlan.Request p = (DeepClonePlan.Request) JSON.deserialize(job.Plan__c, DeepClonePlan.Request.class);
+            String oldRules = p.neverCopyObjects + '|' + p.neverCopyFields;
+            DeepClonePlan.loadRules(p);
+            if (oldRules != p.neverCopyObjects + '|' + p.neverCopyFields) {
+                resp.status = 'Expired';
+                resp.resultMessage = 'An admin changed the rules for what may be copied since clone job ' + job.Name +
+                    ' was previewed. Nothing was copied. Preview again and confirm the new plan.';
+                return resp;
+            }
             DeepClonePlan.Resolved r = DeepClonePlan.resolve(p, false);
             if (!r.errors.isEmpty()) {
                 throw new DeepClonePlan.PlanException('The plan is no longer valid: ' + String.join(r.errors, ' | '));

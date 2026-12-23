@@ -42,12 +42,6 @@ public with sharing class DeepClonePreview {
 
         @InvocableVariable(required=true label='Allowed Objects' description='Comma-separated API names of the objects whose records may be deep cloned.')
         public String allowedObjects;
-
-        @InvocableVariable(label='Never Copy Objects' description='Admin rule. Comma-separated API names of child objects that are never copied, even when asked for.')
-        public String neverCopyObjects;
-
-        @InvocableVariable(label='Never Copy Fields' description='Admin rule. Comma-separated fields whose source value is never copied. Object.Field for one object, a field name alone for every object.')
-        public String neverCopyFields;
     }
 
     public class Response {
@@ -96,8 +90,7 @@ public with sharing class DeepClonePreview {
         p.maxDepth = q.maxDepth == null ? 0 : q.maxDepth.intValue();
         p.maxRecords = q.maxRecords == null ? 0 : q.maxRecords.intValue();
         p.allowedObjects = q.allowedObjects;
-        p.neverCopyObjects = q.neverCopyObjects;
-        p.neverCopyFields = q.neverCopyFields;
+        DeepClonePlan.loadRules(p);
 
         DeepClonePlan.Resolved r;
         try {

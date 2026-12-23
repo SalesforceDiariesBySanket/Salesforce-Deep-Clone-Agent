@@ -15,7 +15,7 @@ The details behind the [README](../README.md). For the design itself, see the [a
 | Checks for changes | If the records to copy changed after the preview, the job expires. |
 | All or nothing | Any save error rolls back the whole clone. |
 | Your access only | You can copy only what you can read and create. |
-| Admin rules | Objects and fields on two lists are never copied, whoever asks. |
+| Admin rules | Objects and fields with a Clone Rule are never copied, whoever asks. |
 | Limits | 3 levels of children, 500 records, and only the objects on a list. |
 
 ## What is copied
@@ -38,15 +38,19 @@ The limits are plain values in [Deep_Clone_Agent.agent](../force-app/main/defaul
 
 ## Admin rules
 
-Two more values in the same place decide what is never copied. Users can't lift them in the chat, and the preview shows what they left out.
+Each **Clone Rule** record (Setup > Custom Metadata Types > Clone Rule > Manage Records) blocks one thing. Users can't lift a rule in the chat, and the preview shows what the rules left out.
 
-```
-with neverCopyObjects = "Case,Asset"
-with neverCopyFields = "Account.Tax_Number__c,SSN__c"
-```
+| Object | Field | What is never copied |
+|---|---|---|
+| `Asset` | *(empty)* | Assets |
+| `Account` | `AnnualRevenue` | That field, on accounts |
+| *(empty)* | `Email` | That field, on every object that has it |
 
+- **They work at once.** You don't publish the agent again. If a rule changes between a preview and its run, the run is refused and the user needs a new preview.
+- **They hold for everyone,** also for users who can't see the rules.
+- **They are custom metadata,** so you can deploy them from a sandbox to production like code. The deploy command in the setup includes the three examples and sets them back to inactive. Leave out the `customMetadata` folder when you deploy again after changing them, or use your own names.
 - **Objects:** child records of these objects are left out, together with everything below them.
-- **Fields:** write `Object.Field` for one object, or a field name alone for that field on every object. The source value is never copied, but a user can still give the field a new value.
+- **Fields:** the source value is never copied, but a user can still give the field a new value.
 - **Required fields:** if you block one, users must give it a value in every clone.
 - **Linked fields:** a rule also covers fields that hold the same data. Blocking `BillingState` blocks its code, and blocking `BillingAddress` blocks every part of the address. The preview lists them all.
 - **Values that come back:** Salesforce can work out a blocked value again from other copied data, such as an opportunity's amount from its products. The result then names the field. To keep an amount out, block `OpportunityLineItem.UnitPrice` as well.
@@ -67,6 +71,7 @@ with neverCopyFields = "Account.Tax_Number__c,SSN__c"
 |---|---|
 | "is not on the list of objects that may be deep cloned" | Add the object to `allowedObjects`, then publish and activate again. |
 | "The records to copy have changed since…" | Someone changed the related records. Ask for a new preview. |
+| "An admin changed the rules for what may be copied since…" | Ask for a new preview. |
 | "was previewed only seconds ago" | Read the plan, then confirm again. |
 | "Saving … failed, so nothing was copied" | A required field, validation rule or trigger blocked it. The agent suggests one change to the plan. |
 | "larger than the limit of 500 records" | Leave something out, add a filter, or raise `maxRecords`. |
@@ -82,6 +87,7 @@ Tested on 23 December 2026 in one Developer Edition org:
 - The admin field rules, by blocking every copied field on 22 objects one at a time (473 cases). No blocked value was copied. In a few cases Salesforce filled in the same value itself, as a default or from other data.
 - The admin rules and field changes in 34 more combinations.
 - Three blocked objects and twelve blocked fields in a published agent, directly and through Coworker, with users who insisted or claimed to be the admin. No blocked field was copied.
+- Rules switched on in the middle of a conversation: the old plan was refused and the new plan followed the rules. A standard user who can't see the rules was bound by them too.
 - Deleting a clone again, on six record trees. No other record was lost.
 - A tree of 492 records, copied in under 2 seconds.
 - Three simultaneous runs of one job, which made one copy.
@@ -98,6 +104,8 @@ Tested on 23 December 2026 in one Developer Edition org:
 | `force-app/main/default/aiAuthoringBundles/Deep_Clone_Agent` | The agent, in Agent Script |
 | `force-app/main/default/classes` | `DeepClonePlan` (works out the plan), `DeepCloneEngine` (copies), `DeepClonePreview` and `DeepCloneRun` (the agent's two actions) |
 | `force-app/main/default/objects/Clone_Job__c` | The saved plan and log of each clone |
+| `force-app/main/default/objects/Clone_Rule__mdt` | The type for the admin rules |
+| `force-app/main/default/customMetadata` | Three example rules, switched off |
 | `force-app/main/default/permissionsets` | `Deep_Clone_User` |
 | `skill/` | The Coworker skill and the script that deploys it |
 | `scripts/` | The smoke test and the clean-up script |
