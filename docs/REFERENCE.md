@@ -253,11 +253,12 @@ Added in version 13, also on 24 December 2026, after a second review, which list
 - A new plan while an older job had stopped. The plan mentioned the old job as a note. "Yes" ran only the new plan. The old job went on when it was asked for by its number, and finished. This worked with the agent and through Coworker.
 - A template with an email address in it. The agent named the address, said that others would see it, and saved the template only after a yes.
 - 1,501 records in the background: 1,200 contacts that each report to the next one, and 300 cases that point at contacts. It took 75 seconds and 18 parts. Every manager and every contact was inside the copy.
+- Three jobs that ended as Cleanup needed, because a test trigger stopped their copied account from being deleted. Continuing the first one while the trigger still blocked it left it at Cleanup needed, with the reason. Once the block was gone, the agent continued it and it closed as Failed, with nothing left. The second closed in the same way after its record had been deleted by hand. The clean-up script deleted the record of the third and closed the job.
 - An example rule switched on by hand, followed by the deploy command of the setup. The rule stayed on.
 - The script that installs the Coworker skill, against ten scripted answers from Salesforce, including refusals and server errors. It stops with an error and no longer reports success.
 - The time one part spends finding its place in a job of 5,000 records: about 0.15 seconds.
 
-**Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). In version 13, three things were tested by the Apex tests only: trying the clean-up of a failed job again, a link that waits while its source changes, and waiting for a locked record. The largest clone on real data in version 13 had 1,501 records (version 11: 4,402), and a clone of exactly 5,000 records was not run. The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
+**Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). In version 13, two things were tested by the Apex tests only: a link that waits while its source changes, and waiting for a locked record. The largest clone on real data in version 13 had 1,501 records (version 11: 4,402), and a clone of exactly 5,000 records was not run. The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
 
 ## What's in this repository
 
