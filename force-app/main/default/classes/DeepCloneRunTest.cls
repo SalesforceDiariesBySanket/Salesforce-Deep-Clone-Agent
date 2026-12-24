@@ -218,10 +218,12 @@ private class DeepCloneRunTest {
             DeepCloneRun.normalise('7'), DeepCloneRun.normalise('clone-7'), DeepCloneRun.normalise(' CLONE-0007 '),
             DeepCloneRun.normalise('clone job CLONE-0007.'), DeepCloneRun.normalise('CLONE-12345') };
         String two = DeepCloneRun.normalise('CLONE-0012 (3 copies)');
+        String count = DeepCloneRun.normalise('3 copies');
         String none = DeepCloneRun.normalise('the last one');
         Test.stopTest();
-        Assert.areEqual(new List<String>{ 'CLONE-0007', 'CLONE-0007', 'CLONE-0007', 'CLONE-0007', 'CLONE-12345' }, read, 'One number names one job.');
+        Assert.areEqual(new List<String>{ 'CLONE-0007', 'CLONE-0007', 'CLONE-0007', 'CLONE-0007', 'CLONE-12345' }, read, 'A job number names one job.');
         Assert.areEqual('CLONE-0012 (3 copies)', two, 'Two numbers are never put together into the number of another job.');
+        Assert.areEqual('3 copies', count, 'A number that counts something is not the number of a job.');
         Assert.areEqual('the last one', none, 'No number, no job.');
     }
 
@@ -313,5 +315,62 @@ private class DeepCloneRunTest {
         Assert.isFalse(text.contains('- Warning 399 '), 'The last ones did not fit.');
         Assert.isTrue(text.contains(' more warnings than fit in this text.'), 'It says so.');
         Assert.isTrue(text.endsWith('is on the clone job, in Created Ids.'), 'The closing lines are not cut off.');
+    }
+
+    @isTest
+    static void shouldNameNoJob_WhenTheNumberCountsSomething() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+        Assert.isTrue(p.ok, p.summary);
+        // The digits of the draft's own number, as a count: "12 copies" for CLONE-0012.
+        String text = Integer.valueOf(p.jobNumber.substringAfter('-')) + ' copies';
+        Test.startTest();
+        DeepCloneRun.Response ran = DeepCloneTestData.run(text, 0);
+        DeepCloneStatus.Response checked = DeepCloneTestData.check(text);
+        DeepCloneTemplate.Response saved = DeepCloneTestData.saveTemplate(text, 'From a count', false);
+        Test.stopTest();
+        assertNothingCopied(ran, 'NotFound');
+        Assert.areEqual('NotFound', checked.status, checked.resultMessage);
+        Assert.isFalse(saved.ok, saved.message);
+        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Template__c WITH SYSTEM_MODE], 'No template was saved.');
+        Assert.areEqual('Draft', DeepCloneTestData.check(p.jobNumber).status, 'The draft is untouched.');
+    }
+
+    @isTest
+    static void shouldDoNothing_WhenTheOperationIsNotKnown() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        Assert.isTrue(p.ok, p.summary);
+        DeepCloneRun.Request q = new DeepCloneRun.Request();
+        q.jobNumber = p.jobNumber;
+        q.operation = 'resume';
+        q.draftValidMinutes = 60;
+        q.minReadSeconds = 0;
+        Test.startTest();
+        DeepCloneRun.Response r = DeepCloneRun.run(new List<DeepCloneRun.Request>{ q })[0];
+        Test.stopTest();
+        assertNothingCopied(r, 'Refused');
+        Assert.isFalse(r.ok, r.resultMessage);
+        Assert.isTrue(r.resultMessage.contains('"resume" is not known'), r.resultMessage);
+        Assert.areEqual('Draft', DeepCloneTestData.check(p.jobNumber).status, 'An operation nobody knows does not start a plan.');
+    }
+
+    @isTest
+    static void shouldFail_WhenARecordItMadeIsGone() {
+        Account gone = new Account(Name = 'Clone Gone');
+        DeepCloneTestData.save(new List<SObject>{ gone });
+        Id sourceId = [SELECT Id FROM Account WHERE Name = 'Clone Source'].Id;
+        delete gone;
+        String refusal;
+        Test.startTest();
+        DeepCloneEngine.requireAll(new List<Id>{ sourceId });
+        try {
+            DeepCloneEngine.requireAll(new List<Id>{ sourceId, gone.Id });
+        } catch (DeepCloneEngine.CloneException e) {
+            refusal = e.getMessage();
+        }
+        Test.stopTest();
+        Assert.isNotNull(refusal, 'A job does not say done when a record it lists does not exist.');
+        Assert.isTrue(refusal.contains('1 of the 2 Account records this clone had made no longer exist'), refusal);
     }
 }

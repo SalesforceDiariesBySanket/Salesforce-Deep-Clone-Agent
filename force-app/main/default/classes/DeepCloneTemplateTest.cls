@@ -289,4 +289,117 @@ private class DeepCloneTemplateTest {
         Assert.isTrue(wrongRequest.summary.contains('is not a name=value pair'), wrongRequest.summary);
         Assert.isTrue(listed.contains('"Broken" for Account') && listed.contains('cannot be read'), listed);
     }
+
+    // ---- a template saved from a plan that used a template -----------------------------------
+
+    @isTest
+    static void shouldKeepTheNameOfThePlan_WhenItIsSavedAsAnotherTemplate() {
+        DeepClonePreview.Request base = plan();
+        base.setFields = 'Name=Old';
+        makeTemplate('Base plan', base);
+        DeepClonePreview.Request changed = plan();
+        changed.template = 'Base plan';
+        changed.setFields = 'Account.Name=FY28';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(changed);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('Name is set to: FY28'), p.summary);
+        DeepCloneTemplate.Response saved = DeepCloneTestData.saveTemplate(p.jobNumber, 'Derived plan', false);
+        Assert.isTrue(saved.ok, saved.message);
+        Assert.isFalse(saved.message.contains('Old'), 'The value that the plan replaced is not part of the template: ' + saved.message);
+        DeepClonePreview.Request again = plan();
+        again.template = 'Derived plan';
+        Test.startTest();
+        Id copyId = DeepCloneTestData.cloneIt(again);
+        Test.stopTest();
+        Assert.areEqual('FY28', [SELECT Name FROM Account WHERE Id = :copyId].Name, 'The template gives the name its plan showed, not the one that plan had replaced.');
+    }
+
+    @isTest
+    static void shouldKeepAFieldEmpty_WhenThePlanIsSavedAsAnotherTemplate() {
+        DeepClonePreview.Request base = plan();
+        base.includeChildren = 'Contacts';
+        base.setFields = 'Contact.Description=Old';
+        makeTemplate('Base plan', base);
+        DeepClonePreview.Request changed = plan();
+        changed.template = 'Base plan';
+        changed.clearFields = 'Contacts.Description';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(changed);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('Description is left empty (requested)'), p.summary);
+        DeepCloneTemplate.Response saved = DeepCloneTestData.saveTemplate(p.jobNumber, 'Derived plan', false);
+        Assert.isTrue(saved.ok, saved.message);
+        DeepClonePreview.Request again = plan();
+        again.template = 'Derived plan';
+        Test.startTest();
+        Id copyId = DeepCloneTestData.cloneIt(again);
+        Test.stopTest();
+        List<Contact> copies = [SELECT Description FROM Contact WHERE AccountId = :copyId];
+        Assert.areEqual(2, copies.size(), 'The template still copies both contacts.');
+        for (Contact c : copies) { Assert.isNull(c.Description, 'What the plan left empty stays empty.'); }
+    }
+
+    /** The template empties the address of the record itself. The request gives every account a city. */
+    private static DeepClonePreview.Response previewACityInAnEmptiedAddress() {
+        DeepClonePreview.Request base = plan();
+        update new Account(Id = base.sourceRecord, BillingStreet = '1 Main Street', BillingCity = 'Mumbai');
+        base.clearFields = 'BillingAddress';
+        makeTemplate('Base plan', base);
+        DeepClonePreview.Request changed = plan();
+        changed.template = 'Base plan';
+        changed.setFields = 'Account.BillingCity=Pune';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(changed);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('BillingCity is set to: Pune'), p.summary);
+        return p;
+    }
+
+    private static void assertACityInAnEmptiedAddress(Id copyId) {
+        Account copy = [SELECT BillingCity, BillingStreet FROM Account WHERE Id = :copyId];
+        Assert.areEqual('Pune', copy.BillingCity, 'The city of the request is not lost to the rule that empties the address around it.');
+        Assert.isNull(copy.BillingStreet, 'The rest of the address stays empty.');
+    }
+
+    @isTest
+    static void shouldGiveTheValueOfTheRequest_WhenTheTemplateEmptiesTheAddressAroundIt() {
+        DeepClonePreview.Response p = previewACityInAnEmptiedAddress();
+        Test.startTest();
+        DeepCloneRun.Response r = DeepCloneTestData.run(p.jobNumber, 0);
+        Test.stopTest();
+        Assert.areEqual('Done', r.status, r.resultMessage);
+        assertACityInAnEmptiedAddress((Id) r.newRecordId);
+    }
+
+    @isTest
+    static void shouldKeepAValueInAnEmptiedAddress_WhenThePlanIsSavedAsAnotherTemplate() {
+        DeepClonePreview.Response p = previewACityInAnEmptiedAddress();
+        DeepCloneTemplate.Response saved = DeepCloneTestData.saveTemplate(p.jobNumber, 'Derived plan', false);
+        Assert.isTrue(saved.ok, saved.message);
+        DeepClonePreview.Request again = plan();
+        again.template = 'Derived plan';
+        Test.startTest();
+        Id copyId = DeepCloneTestData.cloneIt(again);
+        Test.stopTest();
+        assertACityInAnEmptiedAddress(copyId);
+    }
+
+    @isTest
+    static void shouldReplaceNothing_WhenTheUserHasTwoTemplatesOfThatName() {
+        makeTemplate('Renewal', renewal());
+        // Saving refuses a name that is taken. A rename on the Clone Templates tab can still make two of them.
+        insert as system new Clone_Template__c(Name = 'Renewal', Object__c = 'Account', Plan__c = '{"includeChildren":"Cases"}');
+        Map<Id, Clone_Template__c> before = new Map<Id, Clone_Template__c>([SELECT Id, Plan__c FROM Clone_Template__c WHERE Name = 'Renewal' WITH SYSTEM_MODE]);
+        Assert.areEqual(2, before.size(), 'Two templates of one name, both the user\'s own.');
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Opportunities';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+        Assert.isTrue(p.ok, p.summary);
+        Test.startTest();
+        DeepCloneTemplate.Response answer = DeepCloneTestData.saveTemplate(p.jobNumber, 'Renewal', true);
+        Test.stopTest();
+        Assert.isFalse(answer.ok, answer.message);
+        Assert.isTrue(answer.message.contains('has 2 templates "Renewal" for Account'), answer.message);
+        List<Clone_Template__c> now = [SELECT Id, Plan__c FROM Clone_Template__c WITH SYSTEM_MODE];
+        Assert.areEqual(2, now.size(), 'No template was added.');
+        for (Clone_Template__c t : now) { Assert.areEqual(before.get(t.Id).Plan__c, t.Plan__c, 'Neither of the two was changed.'); }
+    }
 }

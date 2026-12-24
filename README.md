@@ -80,12 +80,13 @@ Some records come along without asking, because they can't exist without their p
 Up to 500 records are copied at once, while you wait. A larger copy, up to 5,000 records, runs in the background. The plan says so before you say yes.
 
 - Ask "how far is CLONE-0128?" at any time. Asking only looks: it never starts or repeats a copy. You also get a Salesforce notification when it's done or has failed.
-- About 2,500 records took under 2 minutes in the test org. Automation in your org makes it slower.
+- About 2,500 records took under 2 minutes in the test org, and 5,000 about four and a half. Automation in your org makes it slower.
 - Until it's done, the copy can be seen but isn't complete.
 - Each record is checked again when its turn comes. If it was deleted, moved to another parent, or no longer matches your filter, the copy stops.
+- Before it says done, the copy is checked once more. Every record it made must still be there, and every link it set between the copies must be as it was set. If not, the copy is taken back and you are told why.
 - If it can't finish, the records it made are deleted again. If one of them can't be deleted, the job says **Cleanup needed** and lists it. Emails that your automation has already sent can't be taken back.
 - If it stops halfway, for example because an admin aborted it, the agent tells you. Say "continue CLONE-0128" and it goes on where it stopped.
-- A yes to a new plan runs that plan only. An older job that stopped goes on only when you ask for it by its number.
+- A yes to a new plan runs that plan only. An older job that stopped goes on only when you ask for it by its number. If both are open and it isn't clear which one you mean, the agent asks.
 
 If your org's automation is too heavy for a normal copy, nothing is saved and the agent offers to run the same plan in the background.
 
@@ -184,6 +185,8 @@ If your record page uses Dynamic Actions, add **Deep Clone** in the Lightning Ap
 
 Download the newer version and repeat steps 3, 4 and 5, and step 6 if you use Coworker. Your clone rules, templates and clone jobs stay as they are.
 
+Let background copies finish before you update. A copy that is still running or has stopped can't be finished by a newer version: if you continue it after the update, it is taken back, and you ask for a new plan.
+
 ## How to test it
 
 ### 1. Run the quick check
@@ -204,7 +207,7 @@ It uses your newest account. To test another record, put its Id at the top of [s
 
 ### 2. Run the Apex tests
 
-117 tests, covering 93% of the code. They create their own data and leave nothing behind.
+135 tests, covering 93% of the code. They create their own data and leave nothing behind.
 
 ```bash
 sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --code-coverage --result-format human --wait 10
@@ -291,7 +294,9 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 | A background copy seems stuck | Ask the agent how far the job is. If it has stopped, the agent says so. Say "continue" and it goes on where it stopped |
 | "Cleanup needed" on a job | The copy failed and some of its records could not be deleted again. Their Ids are on the job, in **Created Ids**, with the reason. Fix the reason, or delete the records by hand, then say "continue CLONE-0128": the job checks once more and closes. The [clean-up script](#4-remove-the-test-copy) deletes the records and closes the job in one go |
 | "was moved to another parent" or "no longer fits the filter of the plan" | A record changed while a background copy was running. What the copy had made was deleted again. Ask for a new plan |
-| "There is more than one clone template…" | Two templates for the same object have the same name. Rename or delete one on the **Clone Templates** tab |
+| "no longer exist: someone, or automation, deleted them…" | A record the copy had made was deleted before the copy was done. The rest was removed again. Ask for a new plan |
+| "is not what the clone had just set" | Automation in your org changed a link of a copy right after it was set. The copy was removed again. Ask an admin to look at that automation, or ask for a plan that leaves that field empty |
+| "There is more than one clone template…" or "has 2 templates…" | Two templates for the same object have the same name. Rename or delete one on the **Clone Templates** tab |
 | "would be left out: … already copied through …" | A record can be reached through two lists and is copied once. Ask for the list under the path the message names |
 | The Deep Clone button opens Coworker without a plan | Check that the skill is in your My Skills (setup step 6) |
 | "You do not have access to some records…" | The copy would be incomplete. Ask someone with access to all of them to make it |

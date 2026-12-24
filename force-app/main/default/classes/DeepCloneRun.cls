@@ -13,6 +13,7 @@
  * operations. "start" runs a draft and never touches a job that was started before. "continue" goes on
  * with a background job that has stopped, or tries the cleanup of a failed job again, and never starts
  * a draft. A "yes" to a new plan can therefore not set an old job in motion, or the other way round.
+ * Any other operation is refused before anything is read.
  *
  * Only the user who made the preview can run it. To look at a job without running it, there is
  * DeepCloneStatus.
@@ -40,7 +41,7 @@ public with sharing class DeepCloneRun {
         @InvocableVariable(label='Ok' description='True when the records exist: this run created them, or an earlier run of the same job did.')
         public Boolean ok;
 
-        @InvocableVariable(label='Status' description='Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Stopped (not finished and nothing seems to work on it; it goes on only when the user asks to continue it), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), Draft (a plan that was never started: continue does not start it), TooHeavy (broke a Salesforce limit, nothing copied, can still run in the background), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound.')
+        @InvocableVariable(label='Status' description='Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Stopped (not finished and nothing seems to work on it; it goes on only when the user asks to continue it), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), Draft (a plan that was never started: continue does not start it), TooHeavy (broke a Salesforce limit, nothing copied, can still run in the background), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy, NotFound, or Refused (the operation is neither start nor continue; nothing was done).')
         public String status;
 
         @InvocableVariable(label='New Record Id' description='Id of the new top record. Empty when children were copied into an existing record: that record is not new.')
@@ -64,6 +65,12 @@ public with sharing class DeepCloneRun {
         resp.ok = false;
         resp.newRecordId = '';
 
+        String operation = q.operation == null ? '' : q.operation.trim().toLowerCase();
+        if (operation != '' && operation != 'start' && operation != 'continue') {
+            resp.status = 'Refused';
+            resp.resultMessage = 'Nothing was done. The operation "' + q.operation.trim().abbreviate(40) + '" is not known: it is start or continue.';
+            return resp;
+        }
         String num = normalise(q.jobNumber);
         Id me = UserInfo.getUserId();
         List<Clone_Job__c> jobs;
@@ -88,7 +95,7 @@ public with sharing class DeepCloneRun {
         }
         Clone_Job__c job = jobs[0];
 
-        Boolean toContinue = 'continue'.equalsIgnoreCase(q.operation == null ? '' : q.operation.trim());
+        Boolean toContinue = operation == 'continue';
         if (job.Status__c != 'Draft') {
             // Already started: nothing is copied a second time. It goes on only when that is what was asked.
             Boolean waits = job.Stopped__c || job.Status__c == 'CleanupNeeded';
@@ -191,18 +198,18 @@ public with sharing class DeepCloneRun {
         return resp;
     }
 
+    /** A job number and nothing else: the digits, with or without CLONE- or the words clone, job, number, no. */
+    private static final Pattern JOB_NUMBER = Pattern.compile('(?i)[\\W_]*(?:(?:clone|job|number|no)[\\W_]*)*0*(\\d+)[\\W_]*');
+
     /**
-     * "clone-7", "7", "CLONE-0007", "job CLONE-0007." -> "CLONE-0007". Text with no number, or with more
-     * than one ("CLONE-0012 (3 copies)"), comes back as it is and names no job: digits that stand apart
-     * are never put together into another job's number.
+     * "clone-7", "7", "CLONE-0007", "job CLONE-0007." -> "CLONE-0007". Any other text comes back as it is
+     * and names no job: a number that stands for something else ("3 copies"), or one of several
+     * ("CLONE-0012 (3 copies)"), is never read as the number of a job.
      */
     public static String normalise(String jobNumber) {
         String text = jobNumber == null ? '' : jobNumber.trim();
-        List<String> numbers = new List<String>();
-        Matcher m = Pattern.compile('\\d+').matcher(text);
-        while (m.find()) { numbers.add(m.group()); }
-        if (numbers.size() != 1) { return text; }
-        return 'CLONE-' + numbers[0].replaceFirst('^0+(?=.)', '').leftPad(4, '0');
+        Matcher m = JOB_NUMBER.matcher(text);
+        return m.matches() ? 'CLONE-' + m.group(1).leftPad(4, '0') : text;
     }
 
     private static final Integer MAX_ROOT_LINES = 20;

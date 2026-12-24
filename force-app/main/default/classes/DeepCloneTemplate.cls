@@ -95,10 +95,18 @@ public with sharing class DeepCloneTemplate {
         String objectName = jobs[0].Source_Object__c;
         Clone_Template__c mine;
         Clone_Template__c other;
+        Integer owned = 0;
         for (Clone_Template__c t : [SELECT Id, OwnerId, Owner.Name FROM Clone_Template__c WHERE Name = :name AND Object__c = :objectName
                                     WITH SYSTEM_MODE ORDER BY LastModifiedDate DESC]) {
+            if (t.OwnerId == me) { owned++; }
             if (t.OwnerId == me && mine == null) { mine = t; }
             if (t.OwnerId != me && other == null) { other = t; }
+        }
+        // A rename on the Clone Templates tab can give two templates one name. Which one to replace is then anybody's guess.
+        if (owned > 1) {
+            resp.message = 'Nothing was saved. The user has ' + owned + ' templates "' + name + '" for ' + objectName +
+                ', so it is not clear which one would be replaced. One of them has to be renamed or deleted on the Clone Templates tab first, or the user picks another name.';
+            return;
         }
         if (mine == null && other != null) {
             resp.message = 'Nothing was saved. A template "' + name + '" for ' + objectName + ' already exists and belongs to ' + other.Owner.Name + '. Ask the user for another name.';

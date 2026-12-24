@@ -1287,6 +1287,11 @@ public with sharing class DeepClonePlan {
         // and a rule of the template is left out where the request has spoken.
         Set<String> templateRules = r.request.templateRules == null ? new Set<String>() : r.request.templateRules;
         Set<String> spoken = new Set<String>();
+        // Rules of the template that the request has replaced altogether.
+        Set<String> deadClears = new Set<String>();
+        Set<String> deadSets = new Set<String>();
+        // The fields of the top record that a rule of the template about that record leaves empty, or would.
+        Set<String> emptiedOnTop = new Set<String>();
         Map<String, String> sets = parsePairs(r.request.setFields, 'setFields', r.errors);
         for (Boolean ofTemplate : new List<Boolean>{ false, true }) {
             for (String item : parseList(r.request.clearFields)) {
@@ -1298,7 +1303,13 @@ public with sharing class DeepClonePlan {
                 ObjInfo i = obj == ROOT || objectsInTree.contains(obj) ? info(obj == ROOT ? r.rootObject : obj) : null;
                 Set<String> parts = i == null || i.settable.containsKey(fld) ? new Set<String>() : withLinked(i, fld);
                 if (!parts.isEmpty() && !(obj == ROOT && r.targetParentId != null)) {
-                    parts = claim(r, obj, parts, spoken, ofTemplate);
+                    Set<String> whole = parts;
+                    parts = claim(r, obj, whole, spoken, ofTemplate);
+                    if (parts.isEmpty()) {
+                        deadClears.add(item);
+                    } else if (ofTemplate && obj == ROOT) {
+                        emptiedOnTop.addAll(whole);
+                    }
                     r.clearByObject.get(obj).addAll(parts);
                     for (String part : parts) {
                         if (isRequired(i.name.toLowerCase(), i.settable.get(part))) {
@@ -1307,14 +1318,19 @@ public with sharing class DeepClonePlan {
                     }
                     continue;
                 }
-                if (claim(r, obj, new Set<String>{ fld }, spoken, ofTemplate).isEmpty()) { continue; }
+                if (claim(r, obj, new Set<String>{ fld }, spoken, ofTemplate).isEmpty()) {
+                    deadClears.add(item);
+                    continue;
+                }
                 Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'clearFields', obj, fld);
                 if (fd == null) { continue; }
                 if (isRequired(obj == ROOT ? r.rootObject.toLowerCase() : obj, fd)) {
                     r.errors.add('clearFields: ' + ruleName(r, obj, fd) + ' is required, so it cannot be left out. Give it a value with setFields.');
                     continue;
                 }
-                r.clearByObject.get(obj).addAll(claim(r, obj, withLinked(info(obj == ROOT ? r.rootObject : obj), fld), spoken, ofTemplate));
+                Set<String> linked = withLinked(info(obj == ROOT ? r.rootObject : obj), fld);
+                if (ofTemplate && obj == ROOT) { emptiedOnTop.addAll(linked); }
+                r.clearByObject.get(obj).addAll(claim(r, obj, linked, spoken, ofTemplate));
             }
 
             for (String item : sets.keySet()) {
@@ -1322,7 +1338,10 @@ public with sharing class DeepClonePlan {
                 String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
                 String fld = item.contains('.') ? item.substringAfterLast('.') : item;
                 if (isIdleTemplateRule(r, objectsInTree, item, obj)) { continue; }
-                if (claim(r, obj, new Set<String>{ fld }, spoken, ofTemplate).isEmpty()) { continue; }
+                if (claim(r, obj, new Set<String>{ fld }, spoken, ofTemplate).isEmpty()) {
+                    deadSets.add(item);
+                    continue;
+                }
                 Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'setFields', obj, fld);
                 if (fd == null) { continue; }
                 String raw = sets.get(item);
@@ -1338,6 +1357,31 @@ public with sharing class DeepClonePlan {
                 }
                 r.setByObject.get(obj).put(fld, raw);
             }
+        }
+        // A template can leave a whole address of the top record empty, and the request can give every record
+        // of that object a city. Here the request wins, so the top record gets the city. In a template made
+        // from this plan both would be rules of the template, and there a rule about the record itself wins
+        // over a rule about its object: the city would be lost. So the plan also says the request's value
+        // about the record itself. That changes nothing here, and the template does what this plan does.
+        Map<String, String> ofObject = r.setByObject.get(r.rootObject.toLowerCase());
+        Map<String, String> alsoOnTop = new Map<String, String>();
+        for (String f : emptiedOnTop) {
+            if (ofObject != null && ofObject.containsKey(f) && !r.clearByObject.get(ROOT).contains(f) && !r.setByObject.get(ROOT).containsKey(f)) {
+                alsoOnTop.put(f, ofObject.get(f));
+            }
+        }
+        // A rule that the request has replaced leaves the plan, so that the plan holds what it does and no
+        // more. Saved as a new template, it would otherwise bring the replaced value back: in a template
+        // nothing says any more which of two rules for one field came first.
+        if (!deadClears.isEmpty() || !deadSets.isEmpty() || !alsoOnTop.isEmpty()) {
+            Set<String> clears = parseList(r.request.clearFields);
+            clears.removeAll(deadClears);
+            for (String item : deadSets) { sets.remove(item); }
+            sets.putAll(alsoOnTop);
+            r.request.clearFields = String.join(new List<String>(clears), ', ');
+            r.request.setFields = joinPairs(sets);
+            templateRules.removeAll(deadClears);
+            templateRules.removeAll(deadSets);
         }
         requireNeverFields(r);
     }

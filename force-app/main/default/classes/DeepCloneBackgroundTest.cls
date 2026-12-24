@@ -534,4 +534,205 @@ private class DeepCloneBackgroundTest {
         Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
         Assert.areEqual(5, done.Record_Count__c, 'It went on where it left off: nothing twice.');
     }
+
+    // ---- the copy as the job ends ------------------------------------------------------------
+
+    private static Id outsideManager() {
+        Account elsewhere = new Account(Name = 'Other employer');
+        DeepCloneTestData.save(new List<SObject>{ elsewhere });
+        Contact outside = new Contact(LastName = 'Other manager', AccountId = elsewhere.Id);
+        DeepCloneTestData.save(new List<SObject>{ outside });
+        return outside.Id;
+    }
+
+    /** The first contact, by Id, reports to the second. Each is copied in a part of its own, so the link of the first one waits. */
+    private static List<Contact> copyBothWithOneLinkWaiting() {
+        List<Contact> source = [SELECT Id, LastName FROM Contact WHERE Account.Name = 'Clone Source' ORDER BY Id];
+        update new Contact(Id = source[1].Id, ReportsToId = null);
+        update new Contact(Id = source[0].Id, ReportsToId = source[1].Id);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.excludeChildren = 'all';
+        start(q);
+        DeepCloneBackground.fullPart = 1;
+        worker(1, null).doPart();
+        worker(1, null).doPart();
+        Assert.areEqual(3, made(), 'The account and both contacts.');
+        Assert.areEqual(2, [SELECT COUNT() FROM Contact WHERE Account.Name = 'Clone Copy' AND ReportsToId = null], 'One link waits, and the other contact has no manager.');
+        return source;
+    }
+
+    @isTest
+    static void shouldSetTheLinkOfThePlan_WhenAWaitingCopyWasGivenAnotherOne() {
+        Id outside = outsideManager();
+        List<Contact> source = copyBothWithOneLinkWaiting();
+        String firstName = source[0].LastName;
+        Contact waiting = [SELECT Id FROM Contact WHERE LastName = :firstName AND Account.Name = 'Clone Copy'];
+        // While the copy waits for its manager, someone gives it one from outside the clone. The source is as it was.
+        update new Contact(Id = waiting.Id, ReportsToId = outside);
+        Clone_Job__c done = runToTheEnd(1);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        Contact copy = [SELECT ReportsTo.LastName, ReportsTo.AccountId FROM Contact WHERE Id = :waiting.Id];
+        Assert.areEqual(source[1].LastName, copy.ReportsTo.LastName, 'A lookup that has a value is not for that reason the right one.');
+        Assert.areEqual(done.New_Root_Id__c, copy.ReportsTo.AccountId, 'It points at the copy of its manager.');
+        Assert.areEqual(1, [SELECT COUNT() FROM Contact WHERE Id = :outside], 'The contact outside the clone is left alone.');
+    }
+
+    @isTest
+    static void shouldLeaveACopyAlone_WhenItsLinkNeverWaited() {
+        Id outside = outsideManager();
+        List<Contact> source = copyBothWithOneLinkWaiting();
+        String firstName = source[0].LastName;
+        String secondName = source[1].LastName;
+        // The second contact had no manager when it was copied. Its source gets one afterwards.
+        update new Contact(Id = source[1].Id, ReportsToId = outside);
+        Clone_Job__c done = runToTheEnd(1);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        Assert.isNull([SELECT ReportsToId FROM Contact WHERE LastName = :secondName AND AccountId = :done.New_Root_Id__c].ReportsToId,
+            'Only the copy that waited is linked at the end. The other one keeps what its source had when it was copied.');
+        Assert.isNotNull([SELECT ReportsToId FROM Contact WHERE LastName = :firstName AND AccountId = :done.New_Root_Id__c].ReportsToId, 'The one that waited is linked.');
+    }
+
+    @isTest
+    static void shouldEmptyTheLink_WhenTheSourceHasNoneAnyMore() {
+        Id outside = outsideManager();
+        List<Contact> source = copyBothWithOneLinkWaiting();
+        String firstName = source[0].LastName;
+        Contact waiting = [SELECT Id FROM Contact WHERE LastName = :firstName AND Account.Name = 'Clone Copy'];
+        // While the copy waits, its source loses its manager, and someone gives the copy one from outside the clone.
+        update new Contact(Id = source[0].Id, ReportsToId = null);
+        update new Contact(Id = waiting.Id, ReportsToId = outside);
+        Clone_Job__c done = runToTheEnd(1);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        Assert.isNull([SELECT ReportsToId FROM Contact WHERE Id = :waiting.Id].ReportsToId, 'The copy has what its source has now: no manager.');
+        Assert.areEqual(1, [SELECT COUNT() FROM Contact WHERE Id = :outside], 'The contact outside the clone is left alone.');
+    }
+
+    @isTest
+    static void shouldRefuseALink_WhenItIsNotOnTheRecordAfterTheSave() {
+        List<Contact> source = [SELECT Id FROM Contact ORDER BY Id];
+        update new Contact(Id = source[1].Id, ReportsToId = null);
+        // What the clone has just saved, and what is on the record: automation that empties the lookup again looks like this.
+        List<SObject> asSet = new List<SObject>{ new Contact(Id = source[1].Id, ReportsToId = source[0].Id) };
+        String refusal;
+        String stillThere;
+        Test.startTest();
+        try {
+            DeepCloneEngine.requireLinks('Contact', new Set<String>(), asSet);
+        } catch (DeepCloneEngine.CloneException e) {
+            refusal = e.getMessage();
+        }
+        update asSet;
+        DeepCloneEngine.requireLinks('Contact', new Set<String>(), asSet);
+        // The other way round: the clone took the link off, and it is on the record again.
+        SObject emptied = new Contact(Id = source[1].Id);
+        emptied.put('ReportsToId', null);
+        try {
+            DeepCloneEngine.requireLinks('Contact', new Set<String>{ 'ReportsToId' }, new List<SObject>{ emptied });
+        } catch (DeepCloneEngine.CloneException e) {
+            stillThere = e.getMessage();
+        }
+        Test.stopTest();
+        Assert.isNotNull(refusal, 'A link that is not there is not passed over.');
+        Assert.isTrue(refusal.contains('Contact > ReportsToId') && refusal.contains('automation in this org changed it'), refusal);
+        Assert.isNotNull(stillThere, 'Neither is a link that should be gone.');
+        Assert.isTrue(stillThere.contains('Contact > ReportsToId'), stillThere);
+    }
+
+    @isTest
+    static void shouldRefuseALink_WhenTheCopyCannotBeReadAgain() {
+        List<Contact> source = [SELECT Id FROM Contact ORDER BY Id];
+        List<SObject> asSet = new List<SObject>{ new Contact(Id = source[1].Id, ReportsToId = source[0].Id) };
+        delete [SELECT Id FROM Contact WHERE Id = :source[1].Id];
+        String refusal;
+        Test.startTest();
+        try {
+            DeepCloneEngine.requireLinks('Contact', new Set<String>(), asSet);
+        } catch (DeepCloneEngine.CloneException e) {
+            refusal = e.getMessage();
+        }
+        Test.stopTest();
+        Assert.isNotNull(refusal, 'A copy that is gone has no links to show.');
+        Assert.isTrue(refusal.contains('could not be read again') && !refusal.contains('Contact > Id'), refusal);
+    }
+
+    @isTest
+    static void shouldFail_WhenTheCopyWasDeletedBeforeTheJobEnds() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = null;
+        q.excludeChildren = 'all';
+        Clone_Job__c running = start(q);
+        Assert.areEqual('Running', running.Status__c, 'The account is made, and the job has not said done yet.');
+        Id copyId = (Id) running.Created_Ids__c;
+        delete [SELECT Id FROM Account WHERE Id = :copyId];
+        Clone_Job__c failed = runToTheEnd(200);
+        assertNothingLeft(failed);
+        Assert.isTrue(failed.Error__c.contains('1 of the 1 Account records this clone had made no longer exist'), failed.Error__c);
+        Assert.isNull(failed.New_Root_Id__c, 'No link to a record that is gone.');
+    }
+
+    @isTest
+    static void shouldLeaveTheTargetAlone_WhenACopiedChildWasDeleted() {
+        Account target = new Account(Name = 'Clone Target');
+        DeepCloneTestData.save(new List<SObject>{ target });
+        DeepClonePreview.Request q = plan();
+        q.setFields = null;
+        q.includeChildren = 'Contacts';
+        q.excludeChildren = 'all';
+        q.targetParent = target.Id;
+        start(q);
+        Assert.areEqual(2, [SELECT COUNT() FROM Contact WHERE AccountId = :target.Id], 'Both contacts were copied into the target.');
+        delete [SELECT Id FROM Contact WHERE AccountId = :target.Id AND LastName = 'Worker'];
+        Clone_Job__c failed = runToTheEnd(200);
+        Assert.areEqual('Failed', failed.Status__c, '' + failed.Result__c);
+        Assert.isTrue(failed.Error__c.contains('1 of the 2 Contact records this clone had made no longer exist'), failed.Error__c);
+        Assert.isNull(failed.Created_Ids__c, 'The other copy was taken back.');
+        Assert.areEqual(0, [SELECT COUNT() FROM Contact WHERE AccountId = :target.Id], 'Nothing of the clone is left in the target.');
+        Assert.areEqual(1, [SELECT COUNT() FROM Account WHERE Id = :target.Id], 'The target was there before the clone, and it stays.');
+    }
+
+    @isTest
+    static void shouldSayWhichRecordsWait_InFewCharacters() {
+        String marks;
+        Test.startTest();
+        for (Integer i : new List<Integer>{ 0, 5, 4999 }) { marks = DeepCloneBackground.mark(marks, i); }
+        Test.stopTest();
+        Assert.areEqual(1250, marks.length(), 'Five thousand records, four to a character.');
+        for (Integer i : new List<Integer>{ 0, 5, 4999 }) { Assert.isTrue(DeepCloneBackground.isMarked(marks, i), 'Marked: ' + i); }
+        for (Integer i : new List<Integer>{ 1, 4, 6, 4998, 5000 }) { Assert.isFalse(DeepCloneBackground.isMarked(marks, i), 'Not marked: ' + i); }
+        Assert.isFalse(DeepCloneBackground.isMarked(null, 0), 'No marks, nothing waits.');
+    }
+
+    // ---- between two versions, and a job that cannot be locked --------------------------------
+
+    @isTest
+    static void shouldTakeTheJobBack_WhenAnEarlierVersionStartedIt() {
+        Clone_Job__c running = start(plan());
+        // The notes of a job as the version before wrote them: no format, and the waiting lookups as a list.
+        Map<String, Object> notes = (Map<String, Object>) JSON.deserializeUntyped(running.Work__c);
+        notes.remove('format');
+        notes.remove('waits');
+        notes.put('waiting', new List<String>{ '1.ReportsToId' });
+        update as system new Clone_Job__c(Id = running.Id, Work__c = JSON.serialize(notes));
+        Clone_Job__c failed = runToTheEnd(200);
+        assertNothingLeft(failed);
+        Assert.isTrue(failed.Error__c.contains('started with an earlier version'), failed.Error__c);
+    }
+
+    @isTest
+    static void shouldNotForgetToGiveUp_WhenTheJobCannotBeLocked() {
+        start(plan());
+        DeepCloneBackground w = worker(200, null);
+        w.fails = 4;
+        DeepCloneBackground.lockFails = true;
+        DeepCloneBackground next = w.afterPart('Something unexpected');
+        Assert.areEqual('Running', job().Status__c, 'The job could not be locked, so nothing is on it yet.');
+        Assert.areEqual(5, next.fails, 'The decision stands: the count does not start again.');
+        next.doPart();
+        Assert.isTrue(next.locked, 'A part that cannot lock the job does nothing.');
+        DeepCloneBackground.lockFails = false;
+        next.afterPart(null);
+        Assert.areEqual('Undoing', job().Status__c, 'As soon as the job can be locked, it is given up.');
+        assertNothingLeft(runToTheEnd(200));
+    }
 }

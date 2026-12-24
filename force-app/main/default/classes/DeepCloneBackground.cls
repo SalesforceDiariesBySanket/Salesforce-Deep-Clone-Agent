@@ -17,6 +17,9 @@
  * A part that breaks a Salesforce limit is tried again with a quarter of the records, down to one; the
  * smaller size holds for that level only. A part that cannot get a row someone else is saving waits a
  * minute. Five parts in a row that save nothing, and the job gives up.
+ *
+ * A job is finished by the version that started it. One whose notes an earlier version wrote is taken
+ * back, with that as the reason, because its notes do not say what this version needs to know.
  */
 public with sharing class DeepCloneBackground implements Queueable, Finalizer {
 
@@ -34,14 +37,24 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
     /** Warnings are kept on the job while it runs. Few and short, so that they cannot use up its room. */
     private static final Integer MAX_WARNINGS = 20;
     private static final String LEFT_OVER = 'Records it had made that could NOT be deleted and still exist: ';
+    /** How this version writes the notes of a running job (Work). */
+    private static final Integer FORMAT = 2;
+    private static final String HEX = '0123456789abcdef';
+    /** A test cannot hold a row that another transaction wants, so it says that the job cannot be locked. */
+    @TestVisible private static Boolean lockFails = false;
 
     @TestVisible
     private class Work {
+        /** Set when a job starts. No initial value: notes that were written without it must read as empty. */
+        public Integer format;
         public List<DeepClonePlan.Node> nodes;
         public Datetime startedAt;
         public List<String> warnings = new List<String>();
-        /** level number + '.' + field: lookups to point at the copies once all records exist */
-        public Set<String> waiting = new Set<String>();
+        /**
+         * Lookups to point at the copies once all records exist. Level number + '.' + field -> the records of
+         * that level whose lookup waits, see mark(). Only these are linked at the end.
+         */
+        public Map<String, String> waits = new Map<String, String>();
         /** how many units have been looked at in that last pass */
         public Integer finished = 0;
         /** blocked fields whose value Salesforce filled in again */
@@ -80,6 +93,7 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
     public static void start(Clone_Job__c job, DeepClonePlan.Request p, DeepClonePlan.Resolved r) {
         if (!fits(r)) { throw new DeepCloneEngine.CloneException(TOO_LARGE); }
         Work w = new Work();
+        w.format = FORMAT;
         w.nodes = r.nodes;
         w.startedAt = Datetime.now();
         job.Plan__c = JSON.serialize(p);
@@ -143,8 +157,9 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         if (error != null) {
             next.fails = fails + 1;
             if (next.fails >= MAX_FAILS || (isLimit(error) && part == 1)) {
-                giveUp(error);
-                next.fails = 0;
+                // The count starts again only when the job says that it is being undone. Until then the
+                // decision stands, and the next part that saves nothing gives up at once.
+                if (giveUp(error)) { next.fails = 0; }
             } else if (isLimit(error)) {
                 next.part = Math.max(1, part / 4);
             }
@@ -171,6 +186,7 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
 
     /** The job, when it is unfinished and this chain is still the one that works on it. */
     private Clone_Job__c ourJob(Boolean forUpdate) {
+        if (forUpdate && lockFails) { throw new QueryException('UNABLE_TO_LOCK_ROW'); }
         String q = 'SELECT Id, Name, Status__c, Plan__c, Work__c, Created_Ids__c, Error__c, Record_Count__c FROM Clone_Job__c ' +
             'WHERE Id = :jobId AND Chain__c = :chain AND Status__c IN (\'Running\', \'Undoing\')' + (forUpdate ? ' FOR UPDATE' : '');
         List<Clone_Job__c> jobs = Database.queryWithBinds(q, new Map<String, Object>{ 'jobId' => jobId, 'chain' => chain }, AccessLevel.SYSTEM_MODE);
@@ -227,6 +243,10 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
 
     private void copyPart(Clone_Job__c job) {
         Work w = (Work) JSON.deserialize(job.Work__c, Work.class);
+        if (w.format != FORMAT) {
+            throw new DeepCloneEngine.CloneException('This clone job was started with an earlier version of Deep Clone, and this version cannot finish it. ' +
+                'Preview the clone again and run the new plan.');
+        }
         DeepClonePlan.Request p = (DeepClonePlan.Request) JSON.deserialize(job.Plan__c, DeepClonePlan.Request.class);
         // What an admin forbids while a job runs holds for the rest of it. The records made before
         // cannot be made to fit the new rule, so the whole job is taken back.
@@ -246,25 +266,38 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         Integer position = 0;
         Integer level = -1;
         List<DeepCloneEngine.Unit> units = new List<DeepCloneEngine.Unit>();
-        // Which groups of the level's source records this part takes from, see Node.links.
+        // Where in its level each of these units stands, and which groups of the level's source records
+        // this part takes from, see Node.links.
+        List<Integer> places = new List<Integer>();
         Set<Integer> groups = new Set<Integer>();
         for (Integer n = 0; n < w.nodes.size(); n++) {
             DeepClonePlan.Node node = w.nodes[n];
             if (node.depth == 0 && r.targetParentId != null) { continue; }
-            Boolean wanted = copying || !waitingFields(w, n).isEmpty() || !DeepCloneEngine.neverFields(r, node).isEmpty();
+            Integer first = position;
+            // Once all records exist, the last pass looks at the records whose lookups wait, and at every
+            // record of a level where an admin rule leaves a field out.
+            Map<String, String> waits = copying ? null : waitsOf(w, n);
+            Boolean everyUnit = copying || !DeepCloneEngine.neverFields(r, node).isEmpty();
             for (Integer copy = 0; copy < r.copies; copy++) {
                 for (Integer s = 0; s < node.sourceIds.size(); s++) {
                     Id sourceId = node.sourceIds[s];
                     if (position < created.size()) { ctx.idMaps[copy].put(sourceId, created[position]); }
                     // The next piece of work: up to one part of records, all of one level.
-                    if (wanted && position >= (copying ? created.size() : w.finished) && (level == -1 || (level == n && units.size() < part))) {
-                        if (level == -1) {
-                            level = n;
-                            fitPart((copying ? 'copy.' : 'link.') + n);
+                    if (position >= (copying ? created.size() : w.finished) && (level == -1 || (level == n && units.size() < part))) {
+                        DeepCloneEngine.Unit unit = new DeepCloneEngine.Unit(copy, sourceId);
+                        if (!copying) {
+                            for (String f : waits.keySet()) { if (isMarked(waits.get(f), position - first)) { unit.waits.add(f); } }
+                            w.finished = position + 1;
                         }
-                        units.add(new DeepCloneEngine.Unit(copy, sourceId));
-                        groups.add(s / DeepClonePlan.LINK_GROUP);
-                        if (!copying) { w.finished = position + 1; }
+                        if (everyUnit || !unit.waits.isEmpty()) {
+                            if (level == -1) {
+                                level = n;
+                                fitPart((copying ? 'copy.' : 'link.') + n);
+                            }
+                            units.add(unit);
+                            places.add(position - first);
+                            groups.add(s / DeepClonePlan.LINK_GROUP);
+                        }
                     }
                     position++;
                 }
@@ -275,10 +308,17 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
             // The plan is minutes old by now: the records of this part must still be where it found them.
             DeepCloneEngine.checkUnchanged(ctx, w.nodes[level], groups);
             DeepCloneEngine.saveUnits(ctx, w.nodes[level], units);
+            Map<Id, Integer> placeOf = new Map<Id, Integer>();
+            for (Integer i = 0; i < units.size(); i++) { placeOf.put(ctx.res.createdIds[i], places[i]); }
             created.addAll(ctx.res.createdIds);
-            for (String f : DeepCloneEngine.linkNow(ctx)) { w.waiting.add(level + '.' + f); }
+            // A lookup to a record that a later part copies waits, and the job notes whose lookup it is.
+            Map<String, Set<Id>> waiting = DeepCloneEngine.linkNow(ctx);
+            for (String f : waiting.keySet()) {
+                String key = level + '.' + f;
+                for (Id copyId : waiting.get(f)) { w.waits.put(key, mark(w.waits.get(key), placeOf.get(copyId))); }
+            }
         } else if (level != -1) {
-            w.returned.addAll(DeepCloneEngine.finishUnits(ctx, w.nodes[level], waitingFields(w, level), units));
+            w.returned.addAll(DeepCloneEngine.finishUnits(ctx, w.nodes[level], units));
         } else {
             finish(job, w, r, created);
             return;
@@ -290,17 +330,42 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         }
         job.Created_Ids__c = String.join(created, ',');
         job.Work__c = JSON.serialize(w);
+        if (job.Work__c.length() > 131072) { throw new DeepCloneEngine.CloneException(TOO_LARGE); }
         job.Result__c = progress(job.Name, created.size(), total);
         update as system job;
     }
 
-    private static Set<String> waitingFields(Work w, Integer level) {
-        Set<String> out = new Set<String>();
-        for (String s : w.waiting) { if (s.startsWith(level + '.')) { out.add(s.substringAfter('.')); } }
+    /** The lookups of one level that wait: field -> the marks of the records it waits on. */
+    private static Map<String, String> waitsOf(Work w, Integer level) {
+        Map<String, String> out = new Map<String, String>();
+        for (String key : w.waits.keySet()) {
+            if (key.startsWith(level + '.')) { out.put(key.substringAfter('.'), w.waits.get(key)); }
+        }
         return out;
     }
 
+    /**
+     * Marks say which records of a level wait: one bit for each, in the order of the level, written in hex.
+     * Five thousand records take 1,250 characters, so the marks of a job always fit on it.
+     */
+    @TestVisible
+    private static String mark(String marks, Integer i) {
+        String row = marks == null ? '' : marks;
+        Integer at = i / 4;
+        if (row.length() <= at) { row = row.rightPad(at + 1, '0'); }
+        Integer digit = HEX.indexOf(row.substring(at, at + 1)) | (1 << Math.mod(i, 4));
+        return row.left(at) + HEX.substring(digit, digit + 1) + row.substring(at + 1);
+    }
+
+    @TestVisible
+    private static Boolean isMarked(String marks, Integer i) {
+        Integer at = i / 4;
+        return marks != null && marks.length() > at && (HEX.indexOf(marks.substring(at, at + 1)) & (1 << Math.mod(i, 4))) != 0;
+    }
+
     private static void finish(Clone_Job__c job, Work w, DeepClonePlan.Resolved r, List<Id> created) {
+        // The copies could be seen while the job ran. One that was deleted in the meantime ends the job as failed.
+        DeepCloneEngine.requireAll(created);
         DeepCloneEngine.Result res = new DeepCloneEngine.Result();
         res.createdIds = created;
         res.warnings = w.warnings;
@@ -335,15 +400,18 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
             Result__c = undoing(job.Name, null, error));
     }
 
-    /** Under the job's lock, and only for the chain that is still the job's own. */
-    private void giveUp(String error) {
+    /**
+     * Under the job's lock, and only for the chain that is still the job's own. False when the job could
+     * not be locked: nothing is recorded then, and the caller must not forget what it decided.
+     */
+    private Boolean giveUp(String error) {
         Clone_Job__c job;
         try {
             job = ourJob(true);
         } catch (QueryException e) {
-            return;
+            return false;
         }
-        if (job == null) { return; }
+        if (job == null) { return true; }
         if (job.Status__c == 'Running') {
             startUndo(job, error);
         } else {
@@ -352,6 +420,7 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
             if (w.reason == null) { w.reason = error.abbreviate(300); }
             fail(job, w);
         }
+        return true;
     }
 
     /**

@@ -32,6 +32,8 @@
 #    continue_clone ("continue") goes on with a job that has stopped, or tries
 #    the cleanup of a failed job again, and never starts a draft. Apex refuses
 #    the wrong one, so a "yes" to a new plan cannot set an old job in motion.
+#    When a plan waits for an answer and the talk has since turned to another
+#    job, a bare "yes" names neither of them: the agent asks which one is meant.
 #
 # A template holds selections only (lists, field changes, filters). It has no
 # record, no limits and no admin rules, so it cannot widen any of the controls.
@@ -198,7 +200,7 @@ subagent deep_clone:
               copied, how it runs if the preview says so, the related records that are not included, the field changes, the
               automation, the links to existing records, the admin rules and the warnings, and the
               template when one was used. When the children go into an existing record, name
-              that record. Leave out
+              that record. Keep every line under the heading the preview gave it, and leave out
               a heading the preview has no lines for; without an admin rules section there are no
               admin rules to mention. Then ask ONE question: whether to confirm this plan or
               change it.
@@ -233,6 +235,12 @@ subagent deep_clone:
               answers your question about exactly that one job. It goes on with a background
               job that has stopped, and it tries again to delete what a failed job left behind.
               It never starts a draft. A yes to a plan is never a yes to continue another job.
+
+              TWO THINGS OPEN: when a plan you showed still waits for the user's answer and
+              you have since talked about another job, a bare "yes" or "go ahead" names
+              neither. Call no action. Ask which one is meant and name both job numbers:
+              continue the one, or run the plan of the other. Act only when the answer names
+              a job.
 
               TO CHECK: asked how far a job is, what became of it, what its plan was, or which
               jobs the user has, call {!@actions.check_clone}. It only reads. Call it too when a

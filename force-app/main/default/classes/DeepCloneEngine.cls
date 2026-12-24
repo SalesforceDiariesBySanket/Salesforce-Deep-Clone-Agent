@@ -21,6 +21,10 @@
  *                                            same transaction, or, for a copy made in a later part of a
  *                                            background clone, at the end, from the source as it is then
  *   - to a record outside this tree       -> the same record as the source
+ *
+ * Two things are checked before a clone says it is done, because automation, or in the background a person,
+ * can change the copies while the clone works: a lookup the clone set afterwards is read back, and the
+ * records it made are counted. A link that was changed again, or a copy that is gone, makes the clone fail.
  */
 public with sharing class DeepCloneEngine {
 
@@ -38,6 +42,8 @@ public with sharing class DeepCloneEngine {
     public class Unit {
         public Integer copy;
         public Id sourceId;
+        /** Once the record exists: its lookups that still wait for the copy they point at. */
+        public Set<String> waits = new Set<String>();
         public Unit(Integer copy, Id sourceId) {
             this.copy = copy;
             this.sourceId = sourceId;
@@ -128,6 +134,7 @@ public with sharing class DeepCloneEngine {
         }
         linkDeferred(ctx);
         warnAboutReturned(checkNever(ctx), ctx.res);
+        requireAll(ctx.res.createdIds);
         return ctx.res;
     }
 
@@ -354,26 +361,33 @@ public with sharing class DeepCloneEngine {
 
     /**
      * Background only, after saveUnits and in the same transaction: sets the lookups that waited for a copy
-     * which exists by now. Returns the fields that still wait, for a copy that a later part makes.
+     * which exists by now. Returns what still waits, for a copy that a later part makes: field -> the new
+     * records whose lookup it is.
      */
-    public static Set<String> linkNow(Context ctx) {
+    public static Map<String, Set<Id>> linkNow(Context ctx) {
         linkDeferred(ctx);
-        Set<String> waiting = new Set<String>();
-        for (Deferred d : ctx.deferred) { waiting.add(d.field); }
+        Map<String, Set<Id>> waiting = new Map<String, Set<Id>>();
+        for (Deferred d : ctx.deferred) {
+            if (!waiting.containsKey(d.field)) { waiting.put(d.field, new Set<Id>()); }
+            waiting.get(d.field).add(d.rec.Id);
+        }
         return waiting;
     }
 
     /**
-     * Background only, once all records exist: sets the lookups that were still waiting, and returns the
-     * blocked fields whose value came back. run() links from memory instead.
+     * Background only, once all records exist: sets the lookups that were still waiting (Unit.waits), and
+     * returns the blocked fields whose value came back. run() links from memory instead.
      *
-     * Which record a waiting lookup pointed at is not kept, so the source is read again. A lookup that is
-     * already set on the copy stays as it is. One that is empty gets what the source says now: the copy of
-     * a record of this clone, or the same record when it lies outside. So a copy never ends with an empty
-     * lookup where its source has one.
+     * Only a copy that waits is touched, and it gets what a clone in one go would have given it: the copy
+     * of the record its source points at. Which record that was is not kept, so the source is read again:
+     * the copy gets what the source says now, the same record when that lies outside the clone, or nothing
+     * when the source has no such link any more. Whatever was put on the waiting lookup in the meantime is
+     * replaced.
      */
-    public static Set<String> finishUnits(Context ctx, DeepClonePlan.Node n, Set<String> waiting, List<Unit> units) {
+    public static Set<String> finishUnits(Context ctx, DeepClonePlan.Node n, List<Unit> units) {
         DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
+        Set<String> waiting = new Set<String>();
+        for (Unit u : units) { waiting.addAll(u.waits); }
         Set<String> fields = neverFields(ctx.r, n);
         fields.add('Id');
         fields.addAll(waiting);
@@ -382,36 +396,36 @@ public with sharing class DeepCloneEngine {
         Boolean checkEdits = ctx.startedAt != null && DeepClonePlan.hasStamp(info);
         if (checkEdits) { fields.add('LastModifiedDate'); }
         Map<Id, SObject> rows = readByIds(n.objectName, fields, units, null);
-        Map<Id, SObject> copies = new Map<Id, SObject>();
-        if (!waiting.isEmpty()) {
-            Set<Id> ids = new Set<Id>();
-            for (Unit u : units) { ids.add(ctx.idMaps[u.copy].get(u.sourceId)); }
-            copies.putAll(Database.queryWithBinds('SELECT Id, ' + String.join(new List<String>(waiting), ', ') + ' FROM ' + n.objectName + ' WHERE Id IN :ids',
-                new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE));
-        }
+        // Copies whose waiting lookup ends empty.
+        Map<Id, SObject> emptied = new Map<Id, SObject>();
         for (Unit u : units) {
             SObject row = rows.get(u.sourceId);
-            SObject copy = copies.get(ctx.idMaps[u.copy].get(u.sourceId));
-            if (row == null || (copy == null && !waiting.isEmpty())) {
-                if (waiting.isEmpty()) { continue; }
-                // Without both there is no telling where the link should point: an incomplete copy must not end as done.
-                throw new CloneException('The source record ' + u.sourceId + ' (' + label(n) + ') or its copy was deleted, or you lost access to it, while the clone was running. ' +
-                    'The links of the copy could not be set.');
+            if (row == null) {
+                if (u.waits.isEmpty()) { continue; }
+                // Without it there is no telling where the link should point: an incomplete copy must not end as done.
+                throw new CloneException('The source record ' + u.sourceId + ' (' + label(n) + ') was deleted, or you lost access to it, while the clone was running. ' +
+                    'The links of its copy could not be set.');
             }
             if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) { warnAboutEdits(ctx, info); }
-            for (String f : waiting) {
+            Id copyId = ctx.idMaps[u.copy].get(u.sourceId);
+            for (String f : u.waits) {
                 Id ref = (Id) row.get(f);
-                if (ref == null || copy.get(f) != null) { continue; }
-                // An order keeps no contract of another account, here as in saveUnits.
-                if (contracts && f == 'ContractId' && DeepClonePlan.losesContract(ctx.r, row)) { continue; }
+                // The source has no such link any more, or it is an order, which keeps no contract of another
+                // account (here as in saveUnits). Then the copy has none either.
+                if (ref == null || (contracts && f == 'ContractId' && DeepClonePlan.losesContract(ctx.r, row))) {
+                    if (!emptied.containsKey(copyId)) { emptied.put(copyId, info.token.newSObject(copyId)); }
+                    emptied.get(copyId).put(f, null);
+                    continue;
+                }
                 Deferred d = new Deferred();
-                d.rec = info.token.newSObject(copy.Id);
+                d.rec = info.token.newSObject(copyId);
                 d.field = f;
                 d.sourceRef = ref;
                 d.copy = u.copy;
                 ctx.deferred.add(d);
             }
         }
+        if (!emptied.isEmpty()) { saveLinks(n.objectName, waiting, emptied.values()); }
         linkDeferred(ctx);
         if (!ctx.deferred.isEmpty()) {
             throw new CloneException('A lookup of ' + label(n) + ' (' + ctx.deferred[0].field + ') points at a record of this clone that has no copy. The links could not be set.');
@@ -499,11 +513,80 @@ public with sharing class DeepCloneEngine {
             if (!byType.containsKey(t)) { byType.put(t, new List<SObject>()); }
             byType.get(t).add(u);
         }
-        for (String t : byType.keySet()) {
-            try {
-                Database.update(byType.get(t), true, AccessLevel.USER_MODE);
-            } catch (DmlException e) {
-                throw new CloneException(linkError(t, e));
+        for (String t : byType.keySet()) { saveLinks(t, new Set<String>(), byType.get(t)); }
+    }
+
+    /** Saves lookups of copies and reads them back. emptied: the lookups that some of these copies lose. */
+    private static void saveLinks(String objectName, Set<String> emptied, List<SObject> changes) {
+        try {
+            Database.update(changes, true, AccessLevel.USER_MODE);
+        } catch (DmlException e) {
+            throw new CloneException(linkError(objectName, e));
+        }
+        requireLinks(objectName, emptied, changes);
+    }
+
+    /**
+     * A link the clone has just set, or taken off, must be so on the record. Automation can change a record
+     * while it is saved, without an error, and the copy would then differ from its source without a word.
+     */
+    @TestVisible
+    private static void requireLinks(String objectName, Set<String> emptied, List<SObject> changes) {
+        Set<Id> ids = new Set<Id>();
+        Set<String> fields = new Set<String>{ 'Id' };
+        fields.addAll(emptied);
+        for (SObject change : changes) {
+            ids.add(change.Id);
+            fields.addAll(change.getPopulatedFieldsAsMap().keySet());
+        }
+        Map<Id, SObject> saved = new Map<Id, SObject>(Database.queryWithBinds(
+            'SELECT ' + String.join(new List<String>(fields), ', ') + ' FROM ' + objectName + ' WHERE Id IN :ids',
+            new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE));
+        for (SObject change : changes) {
+            SObject now = saved.get(change.Id);
+            if (now == null) {
+                throw new CloneException('The copy ' + change.Id + ' (' + objectName + ') could not be read again after its links were set: ' +
+                    'it was deleted, or you lost access to it, when it was saved. The copy would not be complete.');
+            }
+            for (String f : fields) {
+                if (!change.isSet(f) || (Id) now.get(f) == (Id) change.get(f)) { continue; }
+                throw new CloneException('The copies of ' + objectName + ' were created and linked to each other, but ' + objectName + ' > ' + f +
+                    ' of the copy ' + change.Id + ' is not what the clone had just set: automation in this org changed it when the copy was saved. ' +
+                    'The copy would not have the links its source has. To clone without this link, ask for a plan that leaves ' + objectName + ' > ' + f + ' empty.');
+            }
+        }
+    }
+
+    /** Whether a record exists does not depend on who may see it. */
+    private without sharing class Counter {
+        private Integer count(String objectName, List<Id> ids) {
+            return Database.countQueryWithBinds('SELECT COUNT() FROM ' + objectName + ' WHERE Id IN :ids',
+                new Map<String, Object>{ 'ids' => ids }, AccessLevel.SYSTEM_MODE);
+        }
+    }
+
+    /**
+     * Done means that every record the job lists exists. Automation can delete a copy while the clone runs,
+     * and in the background the copies can be seen, and deleted, for minutes before the job ends. So they
+     * are counted before a job says done. One that is missing makes the clone fail, and the rest is taken back.
+     */
+    public static void requireAll(List<Id> created) {
+        Map<String, List<Id>> byObject = new Map<String, List<Id>>();
+        for (Id recordId : created) {
+            String name = String.valueOf(recordId.getSObjectType());
+            if (!byObject.containsKey(name)) { byObject.put(name, new List<Id>()); }
+            byObject.get(name).add(recordId);
+        }
+        if (Limits.getQueries() + byObject.size() > Limits.getLimitQueries()) {
+            throw new CloneException('The clone, together with the automation it started, reached the Salesforce query limit.');
+        }
+        Counter counter = new Counter();
+        for (String name : byObject.keySet()) {
+            List<Id> ids = byObject.get(name);
+            Integer missing = ids.size() - counter.count(name, ids);
+            if (missing > 0) {
+                throw new CloneException(missing + ' of the ' + ids.size() + ' ' + name + ' records this clone had made no longer exist: ' +
+                    'someone, or automation, deleted them before the clone was finished. The copy would not be complete.');
             }
         }
     }
