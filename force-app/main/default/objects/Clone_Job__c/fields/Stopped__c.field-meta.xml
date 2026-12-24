@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Stopped__c</fullName>
+    <description>True when a background job is not finished and nothing works on it any more: no chain is named, or nothing has changed for 10 minutes. Asking the Deep Clone Agent to continue the job starts it again where it left off.</description>
+    <formula>AND(
+  OR(ISPICKVAL(Status__c, &quot;Running&quot;), ISPICKVAL(Status__c, &quot;Undoing&quot;)),
+  OR(ISBLANK(Chain__c), (NOW() - LastModifiedDate) * 1440 &gt; 10)
+)</formula>
+    <formulaTreatBlanksAs>BlankAsZero</formulaTreatBlanksAs>
+    <label>Stopped</label>
+    <type>Checkbox</type>
+</CustomField>

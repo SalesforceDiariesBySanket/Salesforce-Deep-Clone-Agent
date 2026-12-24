@@ -24,7 +24,15 @@
         <apexClass>DeepCloneRun</apexClass>
         <enabled>true</enabled>
     </classAccesses>
-    <description>Lets a user deep clone records through the Deep Clone Agent and read their own clone jobs. It adds no access to the records themselves: a user can only clone what they can already read and create.</description>
+    <classAccesses>
+        <apexClass>DeepCloneStatus</apexClass>
+        <enabled>true</enabled>
+    </classAccesses>
+    <classAccesses>
+        <apexClass>DeepCloneTemplate</apexClass>
+        <enabled>true</enabled>
+    </classAccesses>
+    <description>Lets a user deep clone records through the Deep Clone Agent, read their own clone jobs and use clone templates. It adds no access to the records themselves: a user can only clone what they can already read and create.</description>
     <fieldPermissions>
         <editable>false</editable>
         <field>Clone_Job__c.Created_Ids__c</field>
@@ -77,7 +85,27 @@
     </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
+        <field>Clone_Job__c.Stopped__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
         <field>Clone_Job__c.Summary__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>true</editable>
+        <field>Clone_Template__c.Description__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Clone_Template__c.Object__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Clone_Template__c.Plan__c</field>
         <readable>true</readable>
     </fieldPermissions>
     <hasActivationRequired>false</hasActivationRequired>
@@ -91,4 +119,21 @@
         <object>Clone_Job__c</object>
         <viewAllRecords>false</viewAllRecords>
     </objectPermissions>
+    <objectPermissions>
+        <allowCreate>false</allowCreate>
+        <allowDelete>true</allowDelete>
+        <allowEdit>true</allowEdit>
+        <allowRead>true</allowRead>
+        <modifyAllRecords>false</modifyAllRecords>
+        <object>Clone_Template__c</object>
+        <viewAllRecords>false</viewAllRecords>
+    </objectPermissions>
+    <tabSettings>
+        <tab>Clone_Job__c</tab>
+        <visibility>Visible</visibility>
+    </tabSettings>
+    <tabSettings>
+        <tab>Clone_Template__c</tab>
+        <visibility>Visible</visibility>
+    </tabSettings>
 </PermissionSet>

@@ -10,7 +10,8 @@
  * part with the same methods: saveUnits() for the records, finishUnits() for what is left.
  *
  * Lookups:
- *   - to the parent in this tree          -> the new parent
+ *   - to the parent in this tree          -> the new parent, and nothing else: a source record that
+ *                                            no longer hangs under its parent stops the clone
  *   - to another record in this tree      -> the new copy (patched in a second pass when that
  *                                            copy does not exist yet, e.g. a self-hierarchy)
  *   - to a record outside this tree       -> the same record as the source
@@ -104,12 +105,12 @@ public with sharing class DeepCloneEngine {
     private static Set<Id> checkedOwners = new Set<Id>();
     private static Set<Id> inactiveOwners = new Set<Id>();
 
-    /** Rows are read once per level; all copies of a level are saved together. */
+    /**
+     * Rows are read once per level; all copies of a level are saved together. With a target parent there
+     * is no new top record: rootIds stays empty, because the target was there before.
+     */
     public static Result run(DeepClonePlan.Resolved r) {
         Context ctx = new Context(r);
-        if (r.targetParentId != null) {
-            for (Integer c = 0; c < r.copies; c++) { ctx.res.rootIds.add(r.targetParentId); }
-        }
         for (DeepClonePlan.Node n : r.nodes) {
             if (n.sourceIds.isEmpty() || (n.depth == 0 && r.targetParentId != null)) { continue; }
             if (Limits.getQueries() >= Limits.getLimitQueries() - 2) {
@@ -179,9 +180,7 @@ public with sharing class DeepCloneEngine {
             if (row == null) {
                 throw new CloneException('The source record ' + unit.sourceId + ' (' + label(n) + ') was deleted, or you lost access to it, while the clone was running.');
             }
-            if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) {
-                ctx.warnOnce('edited.' + key, 'Some ' + info.name + ' source records were edited while the clone was running. Their copies have the newer values.');
-            }
+            if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) { warnAboutEdits(ctx, info); }
             Map<Id, Id> idMap = ctx.idMaps[unit.copy];
             SObject c = info.token.newSObject();
             Boolean isPerson = personAccounts && (Boolean) row.get('IsPersonAccount');
@@ -189,6 +188,11 @@ public with sharing class DeepCloneEngine {
                 String lf = f.toLowerCase();
                 Object v = row.get(f);
                 Boolean isParent = f == n.parentField;
+                // The copy goes under the copy of the parent the user saw in the plan, or nowhere.
+                if (isParent && (v == null || !idMap.containsKey((Id) v))) {
+                    throw new CloneException('The source record ' + unit.sourceId + ' (' + label(n) + ') was moved to another parent, or lost its parent, after the plan was made. ' +
+                        'Its copy would have landed on a record that is not part of this clone.');
+                }
                 if (!isParent && (clears.contains(lf) || sets.containsKey(lf) || dropped.contains(lf))) { continue; }
                 if (isPerson && lf == 'name') { continue; }
                 Schema.DescribeFieldResult fd = info.settable.get(lf);
@@ -300,10 +304,18 @@ public with sharing class DeepCloneEngine {
         Set<String> fields = neverFields(ctx.r, n);
         fields.add('Id');
         fields.addAll(waiting);
+        Boolean checkEdits = ctx.startedAt != null && DeepClonePlan.hasStamp(info);
+        if (checkEdits) { fields.add('LastModifiedDate'); }
         Map<Id, SObject> rows = readByIds(n.objectName, fields, units);
         for (Unit u : units) {
             SObject row = rows.get(u.sourceId);
-            if (row == null) { continue; }
+            if (row == null) {
+                if (waiting.isEmpty()) { continue; }
+                // Without the source there is no telling where the link should point: an incomplete copy must not end as done.
+                throw new CloneException('The source record ' + u.sourceId + ' (' + label(n) + ') was deleted, or you lost access to it, while the clone was running. ' +
+                    'The links of its copy could not be set.');
+            }
+            if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) { warnAboutEdits(ctx, info); }
             for (String f : waiting) {
                 Id ref = (Id) row.get(f);
                 if (ref == null || !ctx.idMaps[u.copy].containsKey(ref)) { continue; }
@@ -320,6 +332,11 @@ public with sharing class DeepCloneEngine {
         for (Unit u : units) { if (rows.containsKey(u.sourceId)) { found.add(u); } }
         addNeverCheck(ctx, n, info, rulesFor(ctx.r, n, info), found, rows);
         return checkNever(ctx);
+    }
+
+    private static void warnAboutEdits(Context ctx, DeepClonePlan.ObjInfo info) {
+        ctx.warnOnce('edited.' + info.name.toLowerCase(), 'Some ' + info.name + ' source records were edited while the clone was running. ' +
+            'Each copy has the values its source had at the moment it was copied, which can be newer than what the plan showed.');
     }
 
     /**

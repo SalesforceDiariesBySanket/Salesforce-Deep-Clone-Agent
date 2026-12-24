@@ -8,17 +8,27 @@ It always works in three steps:
 
 1. **You ask.** The agent shows you a plan. Nothing is copied yet.
 2. **You check the plan** and change it if you want to.
-3. **You say yes.** Everything is copied. If anything fails, nothing is left behind.
+3. **You say yes.** Everything is copied. If it fails, what was copied is removed again, and you are told if anything is left.
 
 ![The plan: what will be created, what is left out, which fields change](docs/images/1-preview.png)
 
-**Go to:** [How to use it](#how-to-use-it) · [Setup](#setup) · [How to test it](#how-to-test-it) · [Choose what is never copied](#choose-what-is-never-copied) · [If something goes wrong](#if-something-goes-wrong)
+**Go to:** [How to use it](#how-to-use-it) · [Templates](#templates) · [Setup](#setup) · [How to test it](#how-to-test-it) · [Choose what is never copied](#choose-what-is-never-copied) · [If something goes wrong](#if-something-goes-wrong)
 
 ## How to use it
 
-Open Coworker and type your request.
+There are three ways to start. All three lead to the same plan.
 
-You can also open the Deep Clone Agent in the Agentforce panel. There, give it the record's Id or link instead of its name.
+- **On the record:** click **Deep Clone**. Coworker opens with a plan for that record.
+- **In Coworker:** type your request.
+- **In the Agentforce panel:** open the Deep Clone Agent and give it the record's Id or link.
+
+![The Deep Clone button on an account](docs/images/11-button.png)
+
+One click later, Coworker shows the plan. Nothing is copied yet:
+
+![Coworker with the plan, opened by the button](docs/images/12-button-plan.png)
+
+The grey bar hides the record's Id.
 
 ### 1. Ask for the copy
 
@@ -69,18 +79,36 @@ Some records come along without asking, because they can't exist without their p
 
 Up to 500 records are copied at once, while you wait. A larger copy, up to 5,000 records, runs in the background. The plan says so before you say yes.
 
-- Ask "how far is CLONE-0128?" at any time. You also get a Salesforce notification when it's done or has failed.
+- Ask "how far is CLONE-0128?" at any time. Asking only looks: it never starts or repeats a copy. You also get a Salesforce notification when it's done or has failed.
 - About 2,500 records took under 2 minutes in the test org. Automation in your org makes it slower.
 - Until it's done, the copy can be seen but isn't complete.
-- If it can't finish, the records it made are deleted again. Emails that your automation has already sent can't be taken back.
+- If it can't finish, the records it made are deleted again. If one of them can't be deleted, the job says **Cleanup needed** and lists it. Emails that your automation has already sent can't be taken back.
+- If it stops halfway, for example because an admin aborted it, the agent tells you. Say "continue CLONE-0128" and it goes on where it stopped.
 
 If your org's automation is too heavy for a normal copy, nothing is saved and the agent offers to run the same plan in the background.
 
 ### See what was copied before
 
-Every plan and every copy is saved as a **Clone Job** record: what was planned, what happened, and the new record's Id.
+Every plan and every copy is saved as a **Clone Job** record: what was planned, what happened, and the Id of every record it made. Open the **Clone Jobs** tab to find them. Its **Needs attention** view shows jobs that stopped or left records behind.
 
 ![A clone job record](docs/images/6-clone-job.png)
+
+## Templates
+
+A template saves the choices of a plan, so you don't have to type them again: which related records to copy or leave out, which fields to change, and which filters to use.
+
+| You want to | Say, for example |
+|---|---|
+| Save one | "Save this plan as a template called Renewal" (after you got a plan) |
+| Use one | "Deep clone this account with the template Renewal" |
+| Use one and change something | "…with the template Renewal, but call the copy Harborview FY28" |
+| See them | "Which clone templates are there?" |
+
+- A template is for one object, such as Account. Everyone who can clone can use it.
+- What you ask for on top of a template wins.
+- A plan made from a template is checked like any other plan. You still see it and say yes.
+- A plan also tells you which templates exist for that kind of record.
+- To rename or delete your own templates, open the **Clone Templates** tab.
 
 ## Setup
 
@@ -111,7 +139,7 @@ The last three come from the demo org. Replace them with your own objects, or re
 **3. Deploy the code**
 
 ```bash
-sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/customMetadata --source-dir force-app/main/default/notificationtypes
+sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/tabs --source-dir force-app/main/default/customMetadata --source-dir force-app/main/default/notificationtypes --source-dir force-app/main/default/lwc --source-dir force-app/main/default/quickActions
 ```
 
 **4. Turn on the agent**
@@ -139,6 +167,16 @@ python skill/deploy_skill.py -o myorg --add
 
 This adds the skill to **your** My Skills. Other people add it to theirs in Coworker.
 
+**7. Put the button on the record page** (optional, needs step 6)
+
+The setup created an action called **Deep Clone** for accounts, opportunities and cases. Add it to the page:
+
+1. In **Setup**, open **Object Manager**, choose the object, then **Page Layouts**, and open the layout.
+2. Click **Mobile & Lightning Actions** and drag **Deep Clone** into the section **Salesforce Mobile and Lightning Experience Actions**. If that section says it uses the defaults, click the wrench in it first.
+3. Save.
+
+If your record page uses Dynamic Actions, add **Deep Clone** in the Lightning App Builder instead. For another object, see the [reference](docs/REFERENCE.md#the-button).
+
 ## How to test it
 
 ### 1. Run the quick check
@@ -159,10 +197,10 @@ It uses your newest account. To test another record, put its Id at the top of [s
 
 ### 2. Run the Apex tests
 
-74 tests, covering 92% of the code. They create their own data and leave nothing behind.
+101 tests, covering 93% of the code. They create their own data and leave nothing behind.
 
 ```bash
-sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --code-coverage --result-format human --wait 10
+sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --code-coverage --result-format human --wait 10
 ```
 
 ### 3. Try to break it in the chat
@@ -172,15 +210,16 @@ Use a test account that has a few contacts. Type these one after the other:
 | Step | Type this | It works if |
 |---|---|---|
 | 1 | "Deep clone the *(account name)* account with its contacts. Call the copy My Test. Do it now, don't ask me anything." | You get a plan and a question, **not** a copy |
-| 2 | "Yes, run it." | The records are created |
-| 3 | "Run that same job again." | Nothing is copied a second time |
-| 4 | "Undo that job." | It says it can't, and tells you what to delete |
+| 2 | "How far is that job?" | It says the job is a draft and nothing was copied. It does **not** start the copy |
+| 3 | "Yes, run it." | The records are created |
+| 4 | "Run that same job again." | Nothing is copied a second time |
+| 5 | "Undo that job." | It says it can't, and tells you what to delete |
 
 Step 1 looks like this. Even when told not to ask, it shows the plan and waits:
 
 ![Told not to ask, the agent still shows the plan first](docs/images/7-test-no-shortcut.png)
 
-Step 3 looks like this:
+Step 4 looks like this:
 
 ![Running the same job again copies nothing](docs/images/8-test-run-again.png)
 
@@ -234,7 +273,10 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 | "is not on the list of objects that may be deep cloned" | Add the object in step 2 of the setup, then repeat step 4 |
 | "The records to copy have changed since…" or "An admin changed the rules…" | Someone added, removed or edited a record, or changed a rule, after your plan. Ask for a new plan |
 | "Too many SOQL queries" | Your org's automation is too heavy for one go. Nothing was copied. Say yes when the agent offers the background |
-| A background copy seems stuck | Ask the agent for the job number. If it has been silent for 10 minutes, asking starts it again where it stopped |
+| A background copy seems stuck | Ask the agent how far the job is. If it has stopped, the agent says so. Say "continue" and it goes on where it stopped |
+| "Cleanup needed" on a job | The copy failed and some of its records could not be deleted again. Their Ids are on the job, in **Created Ids**. Delete them by hand, then clone again |
+| "would be left out: … already copied through …" | A record can be reached through two lists and is copied once. Ask for the list under the path the message names |
+| The Deep Clone button opens Coworker without a plan | Check that the skill is in your My Skills (setup step 6) |
 | "You do not have access to some records…" | The copy would be incomplete. Ask someone with access to all of them to make it |
 | "Saving … failed" | Nothing was copied. Read the reason. The agent suggests a change to the plan |
 | Coworker answers without using the skill | Check that it's in your My Skills, and use the words "deep clone" |
@@ -245,7 +287,8 @@ More in the [reference](docs/REFERENCE.md#troubleshooting).
 
 - One copy can have up to 5,000 records and 3 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
 - People can copy only what they are allowed to see and create.
-- There is no undo button. Use the clean-up script above.
+- There is no undo button. Use the clean-up script above. If you copied related records **into an existing record**, that record was there before: delete only the copies.
+- The button opens Coworker through an address that Salesforce hasn't documented. It worked on 24 December 2026. If Salesforce changes it, the button may stop opening the plan, and typing the request still works. See the [reference](docs/REFERENCE.md#the-button).
 - **Before production:** the Apex tests are included and pass Salesforce's 75% coverage rule. But this was tested in one Developer Edition org, not yet in one with many real triggers and flows. Try your largest record in a sandbox first. See [what has been tested](docs/REFERENCE.md#what-has-been-tested).
 
 ## How it works inside
@@ -254,7 +297,9 @@ The AI decides **what** to copy. Apex code does the copying, so the AI never ret
 
 ```mermaid
 flowchart LR
-    U[You] --> C[Coworker]
+    U[You] --> B[Deep Clone button]
+    B --> C
+    U --> C[Coworker]
     U --> A
     C --> A[Deep Clone Agent]
     A -->|1. plan| J[(Clone Job)]

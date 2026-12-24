@@ -1,0 +1,228 @@
+/** Saved selections: saving one from a previewed plan, and what a preview makes of one. */
+@isTest
+private class DeepCloneTemplateTest {
+
+    @TestSetup
+    static void setup() {
+        DeepCloneTestData.accountTree();
+    }
+
+    private static DeepClonePreview.Request plan() {
+        return DeepCloneTestData.request([SELECT Id FROM Account WHERE Name = 'Clone Source'].Id);
+    }
+
+    /** Contacts, a new name, no description. */
+    private static DeepClonePreview.Request renewal() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.setFields = 'Name={value} (Renewal)';
+        q.clearFields = 'Description';
+        return q;
+    }
+
+    /** Previews a plan and saves it as a template. */
+    private static void makeTemplate(String name, DeepClonePreview.Request q) {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+        Assert.isTrue(p.ok, p.summary);
+        DeepCloneTemplate.Response r = DeepCloneTestData.saveTemplate(p.jobNumber, name, false);
+        Assert.isTrue(r.ok, r.message);
+    }
+
+    private static DeepClonePreview.Response previewWith(String template, DeepClonePreview.Request q) {
+        q.template = template;
+        Test.startTest();
+        DeepClonePreview.Response r = DeepCloneTestData.preview(q);
+        Test.stopTest();
+        return r;
+    }
+
+    @isTest
+    static void shouldNameTheTemplates_WhenAPreviewUsesNone() {
+        makeTemplate('Renewal', renewal());
+        Test.startTest();
+        DeepClonePreview.Response plain = DeepCloneTestData.preview(plan());
+        DeepClonePreview.Request q = plan();
+        q.template = 'Renewal';
+        DeepClonePreview.Response templated = DeepCloneTestData.preview(q);
+        Test.stopTest();
+        Assert.isTrue(plain.summary.contains('Saved templates for Account: "Renewal"'), plain.summary);
+        Assert.isFalse(templated.summary.contains('Saved templates for'), templated.summary);
+    }
+
+    // ---- saving -----------------------------------------------------------------------------
+
+    @isTest
+    static void shouldKeepTheSelections_WhenAPlanIsSaved() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(renewal());
+        Test.startTest();
+        DeepCloneTemplate.Response r = DeepCloneTestData.saveTemplate(p.jobNumber, 'Renewal', false);
+        Test.stopTest();
+        Assert.isTrue(r.ok, r.message);
+        Assert.isTrue(r.message.contains('copies also Contacts'), r.message);
+        Assert.isTrue(r.message.contains('sets name to {value} (Renewal)'), r.message);
+        Clone_Template__c saved = [SELECT Object__c, Plan__c, OwnerId FROM Clone_Template__c WHERE Name = 'Renewal' WITH SYSTEM_MODE];
+        Assert.areEqual('Account', saved.Object__c, 'A template is for one object.');
+        Assert.areEqual(UserInfo.getUserId(), saved.OwnerId, 'It belongs to the user who saved it.');
+        Assert.isFalse(saved.Plan__c.contains('sourceRecord') || saved.Plan__c.contains('maxRecords'), 'No record and no limits: ' + saved.Plan__c);
+    }
+
+    @isTest
+    static void shouldKeepEverythingAsEverything_WhenThePlanAskedForAll() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'all';
+        q.excludeChildren = 'Cases';
+        Test.startTest();
+        makeTemplate('Whole account', q);
+        Test.stopTest();
+        String saved = [SELECT Plan__c FROM Clone_Template__c WITH SYSTEM_MODE].Plan__c;
+        Assert.isTrue(saved.contains('"includeChildren":"all"'), 'Not the lists this one account happens to have: ' + saved);
+    }
+
+    @isTest
+    static void shouldAskBeforeReplacing_WhenTheUserHasThatName() {
+        makeTemplate('Renewal', renewal());
+        DeepClonePreview.Request other = plan();
+        other.includeChildren = 'Opportunities';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(other);
+        Test.startTest();
+        DeepCloneTemplate.Response asked = DeepCloneTestData.saveTemplate(p.jobNumber, 'renewal', false);
+        String before = [SELECT Plan__c FROM Clone_Template__c WITH SYSTEM_MODE].Plan__c;
+        DeepCloneTemplate.Response replaced = DeepCloneTestData.saveTemplate(p.jobNumber, 'renewal', true);
+        Test.stopTest();
+        Assert.isFalse(asked.ok, asked.message);
+        Assert.isTrue(asked.message.contains('already has a template'), asked.message);
+        Assert.isTrue(before.contains('Contacts'), 'Nothing changed before the user agreed: ' + before);
+        Assert.isTrue(replaced.ok && replaced.message.contains('was replaced'), replaced.message);
+        Assert.isTrue([SELECT Plan__c FROM Clone_Template__c WITH SYSTEM_MODE].Plan__c.contains('Opportunities'), 'One template, with the new selections.');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenTheNameBelongsToSomeoneElse() {
+        makeTemplate('Renewal', renewal());
+        User u = DeepCloneTestData.standardUser();
+        DeepClonePreview.Request q = plan();
+        q.setFields = 'Name=Mine';
+        update new Account(Id = q.sourceRecord, OwnerId = u.Id);
+        DeepCloneTemplate.Response r;
+        System.runAs(u) {
+            DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+            Assert.isTrue(p.ok, p.summary);
+            Test.startTest();
+            r = DeepCloneTestData.saveTemplate(p.jobNumber, 'Renewal', true);
+            Test.stopTest();
+        }
+        Assert.isFalse(r.ok, r.message);
+        Assert.isTrue(r.message.contains('belongs to'), r.message);
+        Assert.areEqual(1, [SELECT COUNT() FROM Clone_Template__c WITH SYSTEM_MODE], 'Nobody replaces the template of another user.');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenThereIsNothingToSave() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        Test.startTest();
+        DeepCloneTemplate.Response plain = DeepCloneTestData.saveTemplate(p.jobNumber, 'Plain', false);
+        DeepCloneTemplate.Response noName = DeepCloneTestData.saveTemplate(p.jobNumber, ' ', false);
+        DeepCloneTemplate.Response noJob = DeepCloneTestData.saveTemplate('CLONE-999999', 'Renewal', false);
+        Test.stopTest();
+        Assert.isTrue(plain.message.contains('copies only what is copied by default'), plain.message);
+        Assert.isTrue(noName.message.contains('Give the template a name'), noName.message);
+        Assert.isTrue(noJob.message.contains('There is no clone job'), noJob.message);
+        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Template__c WITH SYSTEM_MODE], 'Nothing was saved.');
+    }
+
+    // ---- listing ----------------------------------------------------------------------------
+
+    @isTest
+    static void shouldSayWhatEachTemplateHolds_WhenTheyAreListed() {
+        makeTemplate('Renewal', renewal());
+        Test.startTest();
+        DeepCloneTemplate.Response byRecord = DeepCloneTestData.listTemplates(plan().sourceRecord);
+        DeepCloneTemplate.Response forCases = DeepCloneTestData.listTemplates('Case');
+        DeepCloneTemplate.Request wrong = new DeepCloneTemplate.Request();
+        wrong.operation = 'delete';
+        DeepCloneTemplate.Response refused = DeepCloneTemplate.handle(new List<DeepCloneTemplate.Request>{ wrong })[0];
+        Test.stopTest();
+        Assert.isTrue(byRecord.ok, byRecord.message);
+        Assert.isTrue(byRecord.message.contains('"Renewal" for Account'), byRecord.message);
+        Assert.isTrue(byRecord.message.contains('copies also Contacts'), byRecord.message);
+        Assert.isTrue(forCases.message.contains('There are no clone templates for Case yet'), forCases.message);
+        Assert.isFalse(refused.ok, 'A template is not deleted through the agent: ' + refused.message);
+    }
+
+    // ---- using ------------------------------------------------------------------------------
+
+    @isTest
+    static void shouldCopyWhatTheTemplateSays_WhenAPreviewNamesIt() {
+        makeTemplate('Renewal', renewal());
+        DeepClonePreview.Response p = previewWith('renewal', plan());
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('Template: "Renewal"'), p.summary);
+        Assert.isTrue(p.summary.contains('Contacts (Contact): 2 [requested]'), p.summary);
+        DeepCloneRun.Response r = DeepCloneTestData.run(p.jobNumber, 0);
+        Assert.areEqual('Done', r.status, r.resultMessage);
+        Account copy = [SELECT Name, Description, (SELECT Id FROM Contacts) FROM Account WHERE Id = :r.newRecordId];
+        Assert.areEqual('Clone Source (Renewal)', copy.Name, 'The template renames the copy.');
+        Assert.isNull(copy.Description, 'The template leaves the description out.');
+        Assert.areEqual(2, copy.Contacts.size(), 'The template copies the contacts.');
+    }
+
+    @isTest
+    static void shouldLetTheRequestWin_WhenItDisagreesWithTheTemplate() {
+        DeepClonePreview.Request t = renewal();
+        t.includeChildren = 'Contacts, Opportunities';
+        makeTemplate('Renewal', t);
+        DeepClonePreview.Request q = plan();
+        q.excludeChildren = 'Opportunities';
+        q.setFields = 'Name=Another name';
+        q.includeChildren = 'Cases';
+        DeepClonePreview.Response p = previewWith('Renewal', q);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isFalse(p.summary.contains('Opportunities (Opportunity): 2 [requested]'), 'Left out by the request: ' + p.summary);
+        Assert.isTrue(p.summary.contains('Contacts (Contact): 2 [requested]'), 'From the template: ' + p.summary);
+        Assert.isTrue(p.summary.contains('Cases (Case): 2 [requested]'), 'Added by the request: ' + p.summary);
+        Assert.isTrue(p.summary.contains('Name is set to: Another name'), 'The name of the request: ' + p.summary);
+    }
+
+    @isTest
+    static void shouldLeaveARuleOut_WhenItHasNothingToChangeHere() {
+        DeepClonePreview.Request t = plan();
+        t.includeChildren = 'Opportunities';
+        t.setFields = 'Opportunity.CloseDate=+365d';
+        makeTemplate('Next year', t);
+        DeepClonePreview.Request q = plan();
+        q.excludeChildren = 'Opportunities';
+        DeepClonePreview.Response p = previewWith('Next year', q);
+        Assert.isTrue(p.ok, 'A template is used on many records, so this is a line and not a refusal: ' + p.summary);
+        Assert.isTrue(p.summary.contains('has nothing to change in this clone and is left out'), p.summary);
+    }
+
+    @isTest
+    static void shouldNameTheTemplates_WhenTheNameIsUnknown() {
+        makeTemplate('Renewal', renewal());
+        DeepClonePreview.Response p = previewWith('Renewl', plan());
+        Assert.isFalse(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('There is no clone template "Renewl" for Account'), p.summary);
+        Assert.isTrue(p.summary.contains('"Renewal"'), 'The names that exist help to pick the right one: ' + p.summary);
+        Assert.areEqual(1, [SELECT COUNT() FROM Clone_Job__c WITH SYSTEM_MODE], 'Only the job the template was saved from.');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenTheTemplateOrTheRequestCannotBeRead() {
+        insert as system new Clone_Template__c(Name = 'Broken', Object__c = 'Account', Plan__c = 'not a plan');
+        makeTemplate('Renewal', renewal());
+        DeepClonePreview.Request q = plan();
+        q.setFields = 'no pair here';
+        Test.startTest();
+        q.template = 'Broken';
+        DeepClonePreview.Response broken = DeepCloneTestData.preview(q);
+        q.template = 'Renewal';
+        DeepClonePreview.Response wrongRequest = DeepCloneTestData.preview(q);
+        String listed = DeepCloneTestData.listTemplates('Account').message;
+        Test.stopTest();
+        Assert.isFalse(broken.ok, broken.summary);
+        Assert.isTrue(broken.summary.contains('cannot be read'), broken.summary);
+        Assert.isFalse(wrongRequest.ok, wrongRequest.summary);
+        Assert.isTrue(wrongRequest.summary.contains('is not a name=value pair'), wrongRequest.summary);
+        Assert.isTrue(listed.contains('"Broken" for Account') && listed.contains('cannot be read'), listed);
+    }
+}

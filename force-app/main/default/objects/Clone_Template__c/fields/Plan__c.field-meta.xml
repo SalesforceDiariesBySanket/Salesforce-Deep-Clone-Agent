@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Plan__c</fullName>
+    <description>The saved selections as JSON: includeChildren, excludeChildren, clearFields, setFields, childFilters. Written only by the Deep Clone Agent, from a plan it has checked.</description>
+    <label>Selections</label>
+    <length>32768</length>
+    <type>LongTextArea</type>
+    <visibleLines>6</visibleLines>
+</CustomField>

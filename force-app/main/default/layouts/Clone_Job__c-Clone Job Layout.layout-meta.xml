@@ -16,6 +16,10 @@
             </layoutItems>
             <layoutItems>
                 <behavior>Readonly</behavior>
+                <field>Stopped__c</field>
+            </layoutItems>
+            <layoutItems>
+                <behavior>Readonly</behavior>
                 <field>Record_Count__c</field>
             </layoutItems>
             <layoutItems>

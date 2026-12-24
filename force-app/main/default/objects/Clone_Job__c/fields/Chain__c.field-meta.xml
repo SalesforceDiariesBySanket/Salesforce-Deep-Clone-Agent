@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Chain__c</fullName>
+    <description>Names the chain of background parts that works on this job right now. Technical: a part that belongs to an older chain does nothing, so a job that is started again cannot be copied twice. Empty when no part is running.</description>
+    <label>Chain</label>
+    <length>40</length>
+    <required>false</required>
+    <type>Text</type>
+    <unique>false</unique>
+    <externalId>false</externalId>
+</CustomField>

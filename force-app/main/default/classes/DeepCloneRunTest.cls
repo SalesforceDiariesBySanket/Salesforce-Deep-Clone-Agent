@@ -84,9 +84,25 @@ private class DeepCloneRunTest {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Contacts';
         q.targetParent = target.Id;
-        Assert.areEqual(target.Id, cloneIt(q), 'The existing record is the result.');
+        Assert.isNull(cloneIt(q), 'The existing record is not a record this job made, so no new record is named.');
         Assert.areEqual(2, [SELECT COUNT() FROM Contact WHERE AccountId = :target.Id], 'Its new contacts.');
         Assert.areEqual(2, [SELECT COUNT() FROM Account], 'No new account.');
+        Clone_Job__c job = [SELECT New_Root_Id__c, Result__c, Created_Ids__c FROM Clone_Job__c WITH SYSTEM_MODE];
+        Assert.isNull(job.New_Root_Id__c, 'Nothing on the job points at the target as if it were new.');
+        Assert.isTrue(job.Result__c.contains('NOT new'), job.Result__c);
+        Assert.isFalse(job.Created_Ids__c.contains(String.valueOf(target.Id)), 'The target is not on the list of records the job made.');
+    }
+
+    @isTest
+    static void shouldNameOnlyTheFirstCopies_WhenThereAreMany() {
+        DeepClonePreview.Request q = plan();
+        q.copies = 25;
+        q.setFields = 'Name=Clone Many';
+        cloneIt(q);
+        String result = [SELECT Result__c FROM Clone_Job__c WITH SYSTEM_MODE].Result__c;
+        Assert.areEqual(25, [SELECT COUNT() FROM Account WHERE Name = 'Clone Many'], 'All copies were made.');
+        Assert.isTrue(result.contains('And 5 more new Account records.'), 'Twenty are named, the rest counted: ' + result);
+        Assert.isTrue(result.contains('in Created Ids'), 'And the text says where every Id is: ' + result);
     }
 
     @isTest

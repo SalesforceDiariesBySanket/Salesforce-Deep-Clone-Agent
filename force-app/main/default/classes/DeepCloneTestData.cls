@@ -65,13 +65,35 @@ public class DeepCloneTestData {
         return DeepCloneRun.run(new List<DeepCloneRun.Request>{ q })[0];
     }
 
-    /** Previews and runs a plan that is expected to work, and returns the Id of the new record. */
+    /** Previews and runs a plan that is expected to work, and returns the Id of the new record, if there is one. */
     public static Id cloneIt(DeepClonePreview.Request q) {
         DeepClonePreview.Response p = preview(q);
         Assert.isTrue(p.ok, 'The preview should be valid: ' + p.summary);
         DeepCloneRun.Response r = run(p.jobNumber, 0);
         Assert.areEqual('Done', r.status, r.resultMessage);
-        return r.newRecordId;
+        return String.isBlank(r.newRecordId) ? null : (Id) r.newRecordId;
+    }
+
+    public static DeepCloneStatus.Response check(String jobNumber) {
+        DeepCloneStatus.Request q = new DeepCloneStatus.Request();
+        q.jobNumber = jobNumber;
+        return DeepCloneStatus.check(new List<DeepCloneStatus.Request>{ q })[0];
+    }
+
+    public static DeepCloneTemplate.Response saveTemplate(String jobNumber, String name, Boolean replace) {
+        DeepCloneTemplate.Request q = new DeepCloneTemplate.Request();
+        q.operation = 'save';
+        q.jobNumber = jobNumber;
+        q.templateName = name;
+        q.replaceExisting = replace;
+        return DeepCloneTemplate.handle(new List<DeepCloneTemplate.Request>{ q })[0];
+    }
+
+    public static DeepCloneTemplate.Response listTemplates(String forObject) {
+        DeepCloneTemplate.Request q = new DeepCloneTemplate.Request();
+        q.operation = 'list';
+        q.forObject = forObject;
+        return DeepCloneTemplate.handle(new List<DeepCloneTemplate.Request>{ q })[0];
     }
 
     /** An active user without admin rights. Found by permission, because profile names are translated. */

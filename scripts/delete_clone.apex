@@ -1,11 +1,13 @@
-// Deletes the records ONE clone job created. The source records are not touched.
+// Deletes the records ONE clone job created. The source records are not touched, and neither is a
+// record that children were copied into. For a job that says "Cleanup needed" it deletes what that
+// job left behind.
 // Records you added to the copy afterwards may be deleted with their parent.
 // It deletes up to 2,000 records at a time, newest first. After a larger clone, run it again
 // until it says that nothing is left.
 // Run it with:  sf apex run -o <org alias> -f scripts/delete_clone.apex
 String jobNumber = '';           // for example: CLONE-0007
 
-List<Clone_Job__c> jobs = [SELECT Name, Created_Ids__c FROM Clone_Job__c WHERE Name = :jobNumber AND Status__c IN ('Done', 'Failed')];
+List<Clone_Job__c> jobs = [SELECT Name, Created_Ids__c FROM Clone_Job__c WHERE Name = :jobNumber AND Status__c IN ('Done', 'Failed', 'CleanupNeeded')];
 System.assertEquals(1, jobs.size(), 'No finished clone job "' + jobNumber + '". Set jobNumber at the top of this file.');
 
 // Newest first, so children go before their parents. Records that are already gone are skipped.
@@ -34,5 +36,5 @@ for (Integer round = 0; round < 3; round++) {
     }
     if (problem == '') { break; }
 }
-System.debug(LoggingLevel.ERROR, '\nDELETED ' + deleted + ' records created by ' + jobNumber +
+System.debug(LoggingLevel.ERROR, '\nRecords of ' + jobNumber + ' deleted: ' + deleted +
     (deleted >= 2000 ? '. There may be more: run this again.' : problem != '' ? '. Some could not be deleted: ' + problem : '. Nothing is left.'));

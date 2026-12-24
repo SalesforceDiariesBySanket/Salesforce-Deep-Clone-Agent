@@ -93,6 +93,49 @@ private class DeepClonePlanTest {
         assertSays(preview(q), 'is still copied');
     }
 
+    @isTest
+    static void shouldSayWhatWasNotChecked_WhenEverythingCannotBeLookedAt() {
+        DeepClonePlan.everythingBudget = -1;   // no room to look at any list
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'all';
+        DeepClonePreview.Response r = preview(q);
+        assertSays(r, 'could not be checked for records and are NOT included');
+        assertSilentAbout(r, 'Contacts (Contact): 2 [requested]');
+    }
+
+    @isTest
+    static void shouldPointAtTheFirstPath_WhenAListIsAskedForUnderASecondPath() {
+        // The parent case hangs under the account and under one of its contacts. It is copied once, through Cases.
+        // Its child cases are no default list, so asking for them under the contact only would leave them out.
+        update new Case(Id = [SELECT Id FROM Case WHERE Subject = 'Parent case'].Id, ContactId = [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Cases, Contacts, Contacts.Cases, Contacts.Cases.Cases';
+        assertRefused(q, 'are already copied through "Cases"');
+    }
+
+    @isTest
+    static void shouldCopyALevelLater_WhenItMustPointAtCopiesOfAnother() {
+        // A contact role cannot be saved without its contact, so the contacts have to exist first.
+        DeepClonePlan.Resolved r = new DeepClonePlan.Resolved();
+        List<Schema.SObjectType> types = new List<Schema.SObjectType>{ Account.SObjectType, OpportunityContactRole.SObjectType, Contact.SObjectType };
+        List<String> paths = new List<String>{ '', 'Roles', 'Contacts' };
+        List<String> parents = new List<String>{ null, 'OpportunityId', 'AccountId' };
+        for (Integer i = 0; i < types.size(); i++) {
+            DeepClonePlan.Node n = new DeepClonePlan.Node();
+            n.objectName = DeepClonePlan.info(types[i]).name;
+            n.path = paths[i];
+            n.parentField = parents[i];
+            n.depth = i == 0 ? 0 : 1;
+            n.sourceIds.add(sourceId());
+            r.nodes.add(n);
+        }
+        Test.startTest();
+        DeepClonePlan.orderByLinks(r);
+        Test.stopTest();
+        Assert.areEqual('Contact', r.nodes[1].objectName, 'The level the roles point at goes first.');
+        Assert.areEqual('OpportunityContactRole', r.nodes[2].objectName, 'Then the roles.');
+    }
+
     // ---- warnings ---------------------------------------------------------------------------
 
     @isTest

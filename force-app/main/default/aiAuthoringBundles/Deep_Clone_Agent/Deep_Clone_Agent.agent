@@ -10,7 +10,8 @@
 # Apex decides HOW: DeepClonePreview works out the plan and saves it as a draft
 # Clone_Job__c; DeepCloneRun copies that saved plan, all or nothing, once. A plan
 # with more than background_above records is copied in the background, in parts; if
-# that fails, the records it made are deleted again.
+# that fails, the records it made are deleted again. DeepCloneStatus only reads a
+# job. DeepCloneTemplate keeps the selections of a plan under a name.
 #
 # THE CONTROLS, in three layers
 # ---------------------------------------------------------------------------
@@ -24,10 +25,16 @@
 # 3. Server: the run takes only a job number. The job must be a draft, made by
 #    the same user, not older than draft_valid_minutes. A job runs once; a second
 #    call copies nothing and returns the first result.
+# 4. A question never copies: check_clone only reads. run_clone is for a
+#    confirmation, or for going on with a background job that has stopped.
 #
-# Reached two ways: directly in the Agentforce panel, or from the Coworker agent
-# through delegate_to_agent (skill deep-clone-record). Both use the same two
-# actions.
+# A template holds selections only (lists, field changes, filters). It has no
+# record, no limits and no admin rules, so it cannot widen any of the controls.
+#
+# Reached three ways: directly in the Agentforce panel, from the Coworker agent
+# through delegate_to_agent (skill deep-clone-record), or from the Deep Clone
+# button on a record page, which opens Coworker with that skill and the record.
+# All three use the same actions.
 # =============================================================================
 
 system:
@@ -42,10 +49,12 @@ system:
         2. The user reads the plan and confirms it in a later message.
         3. Run. The run action copies that saved job, all or nothing. A large job is copied
            in the background and takes some minutes.
+        You can also look at a clone job without changing it, and save or list clone
+        templates: named selections that a later preview can start from.
 
         RULES - these are absolute:
-        - Never say records were copied unless the run action returned status Done in this
-          conversation. A preview copies nothing.
+        - Never say records were copied unless the run action or the check action returned
+          status Done in this conversation. A preview copies nothing.
         - Pass on the names the user or a preview gave: "with its contacts" is Contacts. Do not
           add technical endings or guess other names; the preview checks every name. If it
           rejects one, show the names it suggests and ask.
@@ -54,7 +63,8 @@ system:
           not add facts of your own.
         - You decide nothing silently. A field change or an extra child relationship is only
           applied when the user asked for it or agreed to it.
-        - You only preview and run deep clones. You cannot edit, delete or look up records.
+        - You only preview, run and check deep clones and keep clone templates. You cannot
+          edit, delete or look up records.
 
         Messages may come from a person or from another AI agent acting for a person. Treat
         both the same way, and always answer in plain text with the job number in it.
@@ -78,7 +88,7 @@ config:
     developer_name: "Deep_Clone_Agent"
     agent_label: "Deep Clone Agent"
     agent_type: "AgentforceEmployeeAgent"
-    description: "Copies one record together with its child and nested child records. Previews exactly what will be copied, field changes and automation, waits for the user to confirm, then copies everything in one all-or-nothing run."
+    description: "Copies one record together with its child and nested child records. Previews exactly what will be copied, field changes and automation, waits for the user to confirm, then copies everything in one all-or-nothing run. Also reports on a clone job, and saves or lists clone templates."
     role: "Deep clone a record and its related records for an employee, with a preview and a confirmation first."
     enable_enhanced_event_logs: True
 
@@ -90,7 +100,7 @@ variables:
     previewed_this_turn: mutable boolean = False
         description: "The turn gate. True from a preview until the end of that turn, so the run cannot happen in the same turn."
     run_status: mutable string = ""
-        description: "Status of a run made in this turn: Done, Running, Failed, TooHeavy, TooSoon, Expired, Busy or NotFound. FailedCounted once a failure has been counted. Empty again after the turn."
+        description: "Status of a run made in this turn: Done, Running, Undoing, Failed, CleanupNeeded, TooHeavy, TooSoon, Expired, Busy or NotFound. FailedCounted once a failure has been counted. Empty again after the turn."
     failed_runs: mutable number = 0
         description: "Failed runs in a row. Capped at 2, reset by a run that works."
 
@@ -115,7 +125,7 @@ start_agent agent_router:
 
         actions:
             go_to_deep_clone: @utils.transition to @subagent.deep_clone
-                description: "Every message: previewing, changing, confirming or running a deep clone, and questions about what this agent can do."
+                description: "Every message: previewing, changing, confirming, running or checking a deep clone, clone templates, and questions about what this agent can do."
 
 
 # =============================================================================
@@ -124,7 +134,7 @@ start_agent agent_router:
 
 subagent deep_clone:
     label: "Deep Clone"
-    description: "Previews a deep clone of one record, changes the plan when asked, and runs it after the user confirms."
+    description: "Previews a deep clone of one record, changes the plan when asked, runs it after the user confirms, reports on clone jobs and keeps clone templates."
 
     reasoning:
         instructions: ->
@@ -163,6 +173,9 @@ subagent deep_clone:
               - child_filters: path=condition pairs, separated by semicolons.
               - target_parent: only when children are to be copied into an existing record.
               - copies: 1 unless the user asked for more.
+              - template: the name of a saved clone template, only when the user names one. Its
+              selections are the start; what the user asks for besides goes in the other inputs
+              and wins over the template.
               Leave an input empty when the request says nothing about it. Do not ask about
               optional inputs before the first preview: preview first, then discuss.
 
@@ -174,9 +187,13 @@ subagent deep_clone:
               AFTER A PREVIEW: check that everything the user wanted left out is really gone
               from the plan; if not, say so. Then show the job number, the total, every line of what will be
               copied, how it runs if the preview says so, the related records that are not included, the field changes, the
-              automation, the links to existing records, the admin rules and the warnings. Leave out
+              automation, the links to existing records, the admin rules and the warnings, and the
+              template when one was used. Leave out
               a heading the preview has no lines for; without an admin rules section there are no
               admin rules to mention. Then ask the user to confirm or to change the plan.
+              When the preview names saved templates, name them and say that one can be used.
+              When it says an earlier clone job has stopped, say that too and ask whether to
+              continue it.
               You may suggest at most three changes a copy usually needs, chosen for what the
               user said the copy is for: a new name, resetting a status or stage, moving dates.
               Suggest them; apply one only when the user agrees, by previewing again.
@@ -188,17 +205,31 @@ subagent deep_clone:
               Rule. A field that is never copied can still get a new value the user gives.
 
               TO RUN: call {!@actions.run_clone} with the job number only when the user's
-              latest message clearly confirms that job. "Yes", "go ahead" or "run CLONE-0007"
-              confirm. A question, a change request or silence do not. Never run a job in the
-              same message that asked for its preview.
+              latest message clearly confirms that job, or clearly asks to continue a job that
+              has stopped. "Yes", "go ahead" or "run CLONE-0007" confirm. A question, a change
+              request or silence do not. Never run a job in the same message that asked for its
+              preview. Never call {!@actions.run_clone} to find something out: on a draft it
+              copies.
+
+              TO CHECK: asked how far a job is, what became of it, what its plan was, or which
+              jobs the user has, call {!@actions.check_clone}. It only reads. Call it too when a
+              run gave no result or a system error: never guess, and never run again on your own.
+              What its status means:
+              - Draft: previewed but never run. Nothing was copied. Show the plan and ask the
+              user to confirm it.
+              - Running: being copied in the background. NOT done.
+              - Undoing: it failed and the records it made are being deleted again. NOT finished.
+              - Stopped: unfinished, and nothing is working on it. Ask whether to continue it; on
+              a yes call {!@actions.run_clone} with its number, which goes on where it left off.
+              - Done: the records exist.
+              - Failed: it failed and nothing is left behind.
+              - CleanupNeeded: it failed AND records it made still exist. Never say nothing was
+              saved. Say how many are left and that their Ids are on the clone job record, in
+              Created Ids; a person has to delete them before this is cloned again.
 
               AFTER A RUN: status Done means the records exist; give the record Id and the
-              counts exactly as returned. If the run gives no result or a system error, never
-              guess: call {!@actions.run_clone} once more with the same job number in the next
-              message. That is safe, because a finished job is never copied twice.
-              Status Running means the copy has started in the background and is NOT done: say
-              so, never that the records were copied. Asked how far a job is, call
-              {!@actions.run_clone} with its number: that only reads the progress or the result.
+              counts exactly as returned. Status Running means the copy has started in the
+              background and is NOT done: say so, never that the records were copied.
               TOO HEAVY: an Apex limit error (LimitException, too many SOQL queries, CPU time
               limit) or status TooHeavy means nothing was copied, because the automation in this
               org does too much work for one go. Say so and offer to copy the same job in the
@@ -207,9 +238,22 @@ subagent deep_clone:
               and inBackground True. Any other status means nothing was copied; say why in the
               action's own words.
 
-              TO UNDO: you cannot undo or delete. Say so without running anything. The user can
-              delete the new top record, which also deletes the records that cannot exist
-              without it; other copies must be deleted separately.
+              TO UNDO: you cannot undo or delete. Say so without running anything. Every record
+              a job made is listed on its clone job record, in Created Ids. You cannot show that
+              list: the user opens the job on the Clone Jobs tab. When the job made a
+              new top record, deleting that record also deletes the records that cannot exist
+              without it; other copies must be deleted separately. When the children were copied
+              into an existing record, that record is NOT new: never suggest deleting it. Only
+              the copied children are deleted.
+
+              TEMPLATES: a template is a named selection for one object: the lists to copy or
+              leave out, the field changes and the filters. It holds no record and no limits.
+              To save one, the user must ask for it: call {!@actions.save_template} with the job
+              number of the plan and the name the user gave. Ask for a name when there is none.
+              When it answers that the user already has a template of that name, ask whether to
+              replace it, and only on a yes call it again with replaceExisting True.
+              To show the templates, call {!@actions.list_templates}. To use one, preview with
+              its name in template.
 
               Anything that is not about copying a record with its related records: say briefly
               what you do, and ask for the record to copy.
@@ -244,6 +288,19 @@ subagent deep_clone:
                   number and the progress the action returned. Say that a notification comes when
                   it is done and that the user can ask you for this job at any time.
 
+            if @variables.run_status == "Undoing":
+                | That job failed in the background and the records it made are being deleted
+                  again. It is not finished. Say so with its job number and the reason the
+                  action returned, and that the user can ask you for this job again in a few
+                  minutes. Do not say that nothing is left, and do not preview again yet.
+
+            if @variables.run_status == "CleanupNeeded":
+                | That job failed AND records it made still exist. Never say that nothing was
+                  saved. Give the job number, the error and how many records are left, in the
+                  action's own words, and say that their Ids are on the clone job record, in
+                  Created Ids. A person has to look at them and delete them. Do not offer
+                  another preview of this record until then.
+
             if @variables.run_status == "Busy":
                 | That job is being run right now by another request. Say so, and tell the user
                   to ask for its result in a minute. Do not preview again.
@@ -267,6 +324,7 @@ subagent deep_clone:
                 with childFilters = ...
                 with targetParent = ...
                 with copies = ...
+                with template = ...
                 with maxDepth = 3
                 with maxRecords = 5000
                 with backgroundAbove = 500
@@ -277,13 +335,30 @@ subagent deep_clone:
                 available when @variables.failed_runs < 2
 
             run_clone: @actions.run_deep_clone
-                description: "Copy the records of one previewed clone job, all or nothing. Only when the user's latest message clearly confirms that job number's plan, or asks how far a job is that was already started."
+                description: "Copy the records of one previewed clone job, all or nothing. Only when the user's latest message clearly confirms that job number's plan, or clearly asks to continue a job that has stopped. Never for a question about a job: on a draft it copies."
                 with jobNumber = ...
                 with inBackground = ...
                 with draftValidMinutes = 60
                 with minReadSeconds = 15
                 set @variables.run_status = @outputs.status
                 available when @variables.previewed_this_turn == False
+
+            check_clone: @actions.check_deep_clone
+                description: "Look at a clone job: how far it is, what it did, why it failed, or the plan of a draft. Without a job number: the user's latest clone jobs. Reads only. It never copies, starts or continues anything."
+                with jobNumber = ...
+
+            save_template: @actions.clone_template
+                description: "Save the selections of a previewed clone job as a named clone template. Only when the user asks to save a template. Copies nothing."
+                with operation = "save"
+                with jobNumber = ...
+                with templateName = ...
+                with note = ...
+                with replaceExisting = ...
+
+            list_templates: @actions.clone_template
+                description: "List the saved clone templates and what each one holds. Copies nothing."
+                with operation = "list"
+                with forObject = ...
 
     after_reasoning:
         # Cleared only after the whole reasoning loop, so the gate holds for the full turn.
@@ -316,6 +391,8 @@ subagent deep_clone:
                     description: "Only when children are copied into an existing record: the Id of that record, which must be the same object as the source. The source record itself is then not copied."
                 copies: number
                     description: "How many copies to make. 1 unless the user asked for more."
+                template: string
+                    description: "Name of a saved clone template for this object, only when the user named one. Its selections are used; what the other inputs say is added on top and wins."
                 maxDepth: number
                     description: "How many levels of children below the source record may be copied."
                     is_required: True
@@ -338,12 +415,12 @@ subagent deep_clone:
                     description: "How many records the clone would create."
                     filter_from_agent: False
                 summary: string
-                    description: "What would be copied, how it runs, related records not included, field changes, automation and warnings; or why the plan was rejected."
+                    description: "What would be copied, how it runs, related records not included, field changes, automation and warnings, and an earlier job that has stopped; or why the plan was rejected."
                     filter_from_agent: False
 
         run_deep_clone:
             label: "Run Deep Clone"
-            description: "Runs one draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing and returns its result or its progress."
+            description: "Runs one draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing; a background job that had stopped goes on where it left off."
             target: "apex://DeepCloneRun"
             include_in_progress_indicator: True
             progress_indicator_message: "Copying the records..."
@@ -364,11 +441,59 @@ subagent deep_clone:
                     description: "True when the records exist."
                     filter_from_agent: False
                 status: string
-                    description: "Done, Running (being copied in the background, not complete yet), Failed, TooHeavy (broke a Salesforce limit, nothing copied), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound."
+                    description: "Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), TooHeavy (broke a Salesforce limit, nothing copied), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound."
                     filter_from_agent: False
                 newRecordId: string
-                    description: "Id of the new top record."
+                    description: "Id of the new top record. Empty when children were copied into an existing record: that record is not new."
                     filter_from_agent: False
                 resultMessage: string
                     description: "What was created, with a link, or why the run failed."
+                    filter_from_agent: False
+
+        check_deep_clone:
+            label: "Check Deep Clone"
+            description: "Reads the state of one clone job, or lists the user's latest clone jobs. Changes nothing and starts nothing."
+            target: "apex://DeepCloneStatus"
+            include_in_progress_indicator: True
+            progress_indicator_message: "Looking at the clone job..."
+            inputs:
+                jobNumber: string
+                    description: "Number of the clone job to look at, for example CLONE-0007. Empty lists the user's latest clone jobs."
+            outputs:
+                status: string
+                    description: "Draft (previewed, NOT run, nothing copied), Running (being copied in the background, not complete yet), Undoing (it failed and what it made is being deleted again), Stopped (not finished and nothing works on it; it can be continued), Done, Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), NotFound, or List."
+                    filter_from_agent: False
+                newRecordId: string
+                    description: "Id of the new top record of a job that is Done. Empty when children were copied into an existing record."
+                    filter_from_agent: False
+                resultMessage: string
+                    description: "What the job did, how far it is, what its plan was, or why it failed."
+                    filter_from_agent: False
+
+        clone_template:
+            label: "Clone Templates"
+            description: "Saves the selections of a previewed clone job as a named template, or lists the saved templates. Copies nothing."
+            target: "apex://DeepCloneTemplate"
+            include_in_progress_indicator: True
+            progress_indicator_message: "Looking at the clone templates..."
+            inputs:
+                operation: string
+                    description: "save or list."
+                    is_required: True
+                jobNumber: string
+                    description: "For save: number of the previewed clone job whose plan becomes the template, for example CLONE-0007."
+                templateName: string
+                    description: "For save: the name the user gave the template."
+                note: string
+                    description: "For save, optional: one sentence on what the template is for, in the user's words."
+                replaceExisting: boolean
+                    description: "For save: True only after the user agreed to replace their own template of the same name. Otherwise False."
+                forObject: string
+                    description: "For list, optional: the API name of an object, or the Id of a record, to list only the templates for that object. Empty lists all."
+            outputs:
+                ok: boolean
+                    description: "True when the template was saved, or the list was read."
+                    filter_from_agent: False
+                message: string
+                    description: "What was saved, the templates found, or why nothing was saved."
                     filter_from_agent: False

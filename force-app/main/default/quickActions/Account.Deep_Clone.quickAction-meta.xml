@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<QuickAction xmlns="http://soap.sforce.com/2006/04/metadata">
+    <actionSubtype>Action</actionSubtype>
+    <description>Opens Agentforce Coworker with the plan for a deep clone of this record. Nothing is copied until the user confirms the plan there.</description>
+    <label>Deep Clone</label>
+    <lightningWebComponent>deepCloneButton</lightningWebComponent>
+    <optionsCreateFeedItem>false</optionsCreateFeedItem>
+    <type>LightningWebComponent</type>
+</QuickAction>

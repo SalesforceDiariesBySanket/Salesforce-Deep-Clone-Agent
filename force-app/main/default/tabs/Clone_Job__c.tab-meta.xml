@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomTab xmlns="http://soap.sforce.com/2006/04/metadata">
+    <customObject>true</customObject>
+    <description>Every deep clone the Deep Clone Agent previewed or ran: its plan, its result and the Ids of the records it made. The Needs attention view shows jobs that stopped or left records behind.</description>
+    <motif>Custom67: Gears</motif>
+</CustomTab>

@@ -2,7 +2,8 @@
  * Agent action: preview a deep clone. Writes nothing except a draft Clone_Job__c row.
  *
  * The summary it returns is the engine's own reading of the request, so what the user confirms
- * is what will run. The run action takes only the job number.
+ * is what will run. The run action takes only the job number. A saved template can supply the
+ * selections; the job keeps the result, not the name.
  *
  * maxDepth, maxRecords, backgroundAbove and allowedObjects have no defaults here: the
  * agent passes them as literals, so the limits live in one visible place (the agent script).
@@ -33,6 +34,9 @@ public with sharing class DeepClonePreview {
 
         @InvocableVariable(label='Copies' description='How many copies to make. 1 when empty.')
         public Decimal copies;
+
+        @InvocableVariable(label='Template' description='Optional. Name of a saved clone template for this object. Its selections are used, and what the other inputs say is added on top and wins.')
+        public String template;
 
         @InvocableVariable(required=true label='Max Depth' description='How many levels of children below the source record may be copied.')
         public Decimal maxDepth;
@@ -95,6 +99,13 @@ public with sharing class DeepClonePreview {
         p.maxRecords = Math.min(p.maxRecords, DeepCloneBackground.MAX_RECORDS);
         p.allowedObjects = q.allowedObjects;
         p.backgroundAbove = q.backgroundAbove == null ? null : q.backgroundAbove.intValue();
+        if (String.isNotBlank(q.template)) {
+            String problem = DeepCloneTemplate.apply(p, q.template);
+            if (problem != null) {
+                resp.summary = 'This plan cannot be used. Nothing was saved.\n- ' + problem;
+                return resp;
+            }
+        }
         DeepClonePlan.loadRules(p);
 
         DeepClonePlan.Resolved r;
@@ -104,6 +115,7 @@ public with sharing class DeepClonePreview {
             resp.summary = 'The plan could not be worked out: ' + e.getMessage();
             return resp;
         }
+        if (r.errors.isEmpty() && r.background && !DeepCloneBackground.fits(r)) { r.errors.add(DeepCloneBackground.TOO_LARGE); }
         if (!r.errors.isEmpty()) {
             resp.summary = 'This plan cannot be used. Nothing was saved.\n- ' + String.join(r.errors, '\n- ');
             if (r.nodes.size() > 1 || !r.available.isEmpty()) {
@@ -130,7 +142,19 @@ public with sharing class DeepClonePreview {
         resp.jobNumber = job.Name;
         resp.recordCount = r.total * r.copies;
         resp.summary = 'Clone job ' + job.Name + ' (draft, nothing copied yet)\n' + summary +
-            '\n\nTo copy: the user confirms, then run clone job ' + job.Name + '.';
+            '\n\nTo copy: the user confirms, then run clone job ' + job.Name + '.' +
+            (String.isBlank(p.template) ? DeepCloneTemplate.namesFor(r.rootObject) : '') + stoppedJobs();
         return resp;
+    }
+
+    /** A background job that has stopped waits for its user. A user who comes back for another clone hears about it here. */
+    private static String stoppedJobs() {
+        Id me = UserInfo.getUserId();
+        List<String> names = new List<String>();
+        for (Clone_Job__c job : [SELECT Name FROM Clone_Job__c WHERE CreatedById = :me AND Stopped__c = true WITH SYSTEM_MODE ORDER BY CreatedDate DESC LIMIT 5]) {
+            names.add(job.Name);
+        }
+        return names.isEmpty() ? '' : '\n\nAlso tell the user: ' + String.join(names, ', ') + (names.size() == 1 ? ' is an earlier clone job that has' : ' are earlier clone jobs that have') +
+            ' stopped before finishing. Nothing is working on ' + (names.size() == 1 ? 'it' : 'them') + '. Ask whether to continue.';
     }
 }

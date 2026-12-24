@@ -4,22 +4,33 @@
  *
  * Everything it needs is on the job record: Work__c lists the source records, Created_Ids__c the
  * records made so far, in the same order. Both are saved in the same transaction as the records, so
- * whatever happens, the job knows what exists and the next part continues there. Starting it twice
- * is harmless: the job is locked while a part runs, and each part takes the next piece of work.
+ * whatever happens, the job knows what exists and the next part continues there.
  *
  *   Running: make the records, level by level, then link records that point at each other.
- *   Undoing: a part failed for good. Delete what was made, newest first. Then the job is Failed.
+ *   Undoing: the job failed for good. Delete what was made, newest first. Then the job is Failed, or
+ *            CleanupNeeded when some of those records could not be deleted.
  *
- * A part that breaks a Salesforce limit is tried again with fewer records, down to one. The next part
- * is started by the finalizer, which leaves the part's own queueable slot to the org's automation.
+ * One chain of parts works on a job, and Chain__c names it. A part of any other chain does nothing, so
+ * a job that is continued after it stopped is never copied twice. The next part is started by the
+ * finalizer, which leaves the part's own queueable slot to the org's automation.
+ *
+ * A part that breaks a Salesforce limit is tried again with a quarter of the records, down to one; the
+ * smaller size holds for that level only. A part that cannot get a row someone else is saving waits a
+ * minute. Five parts in a row that save nothing, and the job gives up.
  */
 public with sharing class DeepCloneBackground implements Queueable, Finalizer {
 
     /** What fits in the long text fields of one job. */
     public static final Integer MAX_RECORDS = 5000;
-    /** One trigger batch. */
-    public static final Integer FULL_PART = 200;
-    private static final Integer STUCK_MINUTES = 10;
+    /** One trigger batch. A test makes it smaller, to copy a few records in several parts. */
+    @TestVisible private static Integer fullPart = 200;
+    public static final String TOO_LARGE = 'This plan has too many records and lists to keep track of in one clone job. ' +
+        'Narrow it with excludeChildren or childFilters, or clone in two steps with targetParent.';
+    /** Work__c holds 131,072 characters. The rest is room for warnings. */
+    private static final Integer MAX_WORK = 120000;
+    /** Salesforce lets a finalizer start a failed job again five times in a row. The fifth start is the undo. */
+    private static final Integer MAX_FAILS = 5;
+    private static final String LOCK_ERROR = 'UNABLE_TO_LOCK_ROW: a record this part needs was being saved by someone else.';
 
     @TestVisible
     private class Work {
@@ -32,25 +43,39 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         public Integer finished = 0;
         /** blocked fields whose value Salesforce filled in again */
         public Set<String> returned = new Set<String>();
-        /** records an undo could not delete, and how many there were after the round before */
+        /** records an undo could not delete, why, and how many there were after the round before */
         public List<Id> left = new List<Id>();
+        public String reason;
         public Integer leftBefore;
     }
 
     private Id jobId;
+    private String chain;
+    /** How many records one part takes, and the level that size was found for. */
     @TestVisible private Integer part;
-    @TestVisible private Integer tries;
+    @TestVisible private String scope;
+    /** Parts in a row that saved nothing. */
+    @TestVisible private Integer fails = 0;
+    /** A part that could not get its rows: it saved nothing and simply runs again. */
+    @TestVisible private Boolean locked = false;
 
     @TestVisible
-    private DeepCloneBackground(Id jobId, Integer part, Integer tries) {
+    private DeepCloneBackground(Id jobId, String chain, Integer part, String scope) {
         this.jobId = jobId;
+        this.chain = chain;
         this.part = part;
-        this.tries = tries;
+        this.scope = scope;
     }
 
-    // ---- start and resume -------------------------------------------------------------------
+    // ---- start and continue -----------------------------------------------------------------
+
+    /** The undo keeps its notes in the same field, so the list of source records has to leave room. */
+    public static Boolean fits(DeepClonePlan.Resolved r) {
+        return JSON.serialize(r.nodes).length() <= MAX_WORK;
+    }
 
     public static void start(Clone_Job__c job, DeepClonePlan.Request p, DeepClonePlan.Resolved r) {
+        if (!fits(r)) { throw new DeepCloneEngine.CloneException(TOO_LARGE); }
         Work w = new Work();
         w.nodes = r.nodes;
         w.startedAt = Datetime.now();
@@ -58,48 +83,67 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         job.Work__c = JSON.serialize(w);
         job.Created_Ids__c = null;
         job.Status__c = 'Running';
+        job.Chain__c = newChain();
         job.Result__c = progress(job.Name, 0, r.total * r.copies);
         update as system job;
-        System.enqueueJob(new DeepCloneBackground(job.Id, FULL_PART, 0));
+        System.enqueueJob(new DeepCloneBackground(job.Id, job.Chain__c, fullPart, null));
     }
 
-    /** The chain can break, for example when an admin aborts it in Setup. Asking for the job repairs that. */
-    public static Boolean resumeIfStuck(Clone_Job__c job) {
-        if (job.LastModifiedDate.addMinutes(STUCK_MINUTES) > Datetime.now()) { return false; }
-        update as system new Clone_Job__c(Id = job.Id);
-        System.enqueueJob(new DeepCloneBackground(job.Id, FULL_PART, 0));
+    /**
+     * A chain can end before its job does: an admin aborts it, or Salesforce refuses to start a failed
+     * part yet again. Stopped__c shows that. The job goes on only when its user asks, with a new chain,
+     * so a part of the old chain that turns up late finds a job that is no longer its own.
+     */
+    public static Boolean resumeIfStopped(Clone_Job__c job) {
+        if (job.Stopped__c != true) { return false; }
+        String chain = newChain();
+        update as system new Clone_Job__c(Id = job.Id, Chain__c = chain);
+        System.enqueueJob(new DeepCloneBackground(job.Id, chain, fullPart, null));
         return true;
+    }
+
+    private static String newChain() {
+        return EncodingUtil.convertToHex(Crypto.generateAesKey(128));
     }
 
     // ---- the chain --------------------------------------------------------------------------
 
     public void execute(QueueableContext context) {
-        System.attachFinalizer(new DeepCloneBackground(jobId, part, tries));
-        doPart(jobId, part);
+        // The finalizer is the object that does the work. What it learns in a part that then breaks a
+        // limit (which level, which size) is still there when it decides how to go on.
+        DeepCloneBackground worker = new DeepCloneBackground(jobId, chain, part, scope);
+        worker.fails = fails;
+        System.attachFinalizer(worker);
+        worker.doPart();
     }
 
     public void execute(FinalizerContext context) {
         afterPart(context.getResult() == ParentJobResult.SUCCESS ? null : context.getException().getMessage());
     }
 
-    /** A failed part has saved nothing. Smaller parts help against limits, waiting helps against locks. */
+    /** A part that failed has saved nothing. Smaller parts help against limits, waiting helps against locks. */
     @TestVisible
     private DeepCloneBackground afterPart(String error) {
-        DeepCloneBackground next;
-        if (error == null) {
-            next = new DeepCloneBackground(jobId, part, 0);
-        } else if (isLimit(error) && part > 1) {
-            next = new DeepCloneBackground(jobId, Math.max(1, part / 4), 0);
-        } else if (!isLimit(error) && tries < 3) {
-            next = new DeepCloneBackground(jobId, part, tries + 1);
-        } else {
-            giveUp(jobId, error);
-            next = new DeepCloneBackground(jobId, part, 0);
+        if (error == null && locked) { error = LOCK_ERROR; }
+        DeepCloneBackground next = new DeepCloneBackground(jobId, chain, part, scope);
+        if (error != null) {
+            next.fails = fails + 1;
+            if (next.fails >= MAX_FAILS || (isLimit(error) && part == 1)) {
+                giveUp(error);
+                next.fails = 0;
+            } else if (isLimit(error)) {
+                next.part = Math.max(1, part / 4);
+            }
         }
-        List<Clone_Job__c> open = [SELECT Id FROM Clone_Job__c WHERE Id = :jobId AND Status__c IN ('Running', 'Undoing') WITH SYSTEM_MODE];
-        if (open.isEmpty()) { return null; }
+        if (ourJob(false) == null) { return null; }
         // A test runs the parts itself: Apex tests do not run a chain.
-        if (!Test.isRunningTest()) { System.enqueueJob(next, next.tries > 0 ? 1 : 0); }
+        if (!Test.isRunningTest()) {
+            try {
+                System.enqueueJob(next, error != null && !isLimit(error) ? 1 : 0);
+            } catch (Exception e) {
+                stop();
+            }
+        }
         return next;
     }
 
@@ -111,34 +155,72 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         return message.contains('UNABLE_TO_LOCK_ROW');
     }
 
+    /** The job, when it is unfinished and this chain is still the one that works on it. */
+    private Clone_Job__c ourJob(Boolean forUpdate) {
+        String q = 'SELECT Id, Name, Status__c, Plan__c, Work__c, Created_Ids__c, Error__c, Record_Count__c FROM Clone_Job__c ' +
+            'WHERE Id = :jobId AND Chain__c = :chain AND Status__c IN (\'Running\', \'Undoing\')' + (forUpdate ? ' FOR UPDATE' : '');
+        List<Clone_Job__c> jobs = Database.queryWithBinds(q, new Map<String, Object>{ 'jobId' => jobId, 'chain' => chain }, AccessLevel.SYSTEM_MODE);
+        return jobs.isEmpty() ? null : jobs[0];
+    }
+
     @TestVisible
-    private static void doPart(Id jobId, Integer part) {
-        List<Clone_Job__c> jobs = [
-            SELECT Id, Name, Status__c, Plan__c, Work__c, Created_Ids__c, Error__c, Record_Count__c
-            FROM Clone_Job__c WHERE Id = :jobId WITH SYSTEM_MODE FOR UPDATE
-        ];
-        if (jobs.isEmpty()) { return; }
-        Clone_Job__c job = jobs[0];
-        if (job.Status__c == 'Undoing') {
-            undoPart(job, part);
-        } else if (job.Status__c == 'Running') {
-            Savepoint sp = Database.setSavepoint();
-            try {
-                copyPart(job, part);
-            } catch (Exception e) {
-                if (isLimit(e.getMessage()) || isLock(e.getMessage())) { throw e; }
-                Database.rollback(sp);
+    private void doPart() {
+        Clone_Job__c job;
+        try {
+            job = ourJob(true);
+        } catch (QueryException e) {
+            locked = true;
+            return;
+        }
+        if (job == null) { return; }
+        Savepoint sp = Database.setSavepoint();
+        try {
+            if (job.Status__c == 'Undoing') { undoPart(job); } else { copyPart(job); }
+        } catch (Exception e) {
+            String message = e.getMessage();
+            // The finalizer makes the part smaller. Throwing takes back everything this part did.
+            if (isLimit(message)) { throw e; }
+            Database.rollback(sp);
+            if (isLock(message)) {
+                locked = true;
+            } else if (job.Status__c == 'Undoing') {
+                throw e;
+            } else {
                 // Nobody can act on "null object" alone: an unexpected error also says where it happened.
-                startUndo(jobId, job.Name, e.getMessage() + (e instanceof DeepCloneEngine.CloneException ? '' : ' (' + e.getStackTraceString() + ')'));
+                startUndo(job, message + (e instanceof DeepCloneEngine.CloneException ? '' : ' (' + e.getStackTraceString() + ')'));
             }
         }
     }
 
+    /** The size that worked for one level says nothing about the next: another object, other automation. */
+    private void fitPart(String scopeNow) {
+        if (scope != scopeNow) {
+            scope = scopeNow;
+            part = fullPart;
+        }
+    }
+
+    /** Nothing works on the job any more. It shows as stopped at once, and its user is told. */
+    @TestVisible
+    private void stop() {
+        Clone_Job__c job = ourJob(false);
+        if (job == null) { return; }
+        update as system new Clone_Job__c(Id = job.Id, Chain__c = null);
+        tell(job.Id, 'Deep clone stopped', job.Name + ' has stopped before it was finished. Ask the Deep Clone Agent to continue clone job ' + job.Name + '.');
+    }
+
     // ---- copy -------------------------------------------------------------------------------
 
-    private static void copyPart(Clone_Job__c job, Integer part) {
+    private void copyPart(Clone_Job__c job) {
         Work w = (Work) JSON.deserialize(job.Work__c, Work.class);
         DeepClonePlan.Request p = (DeepClonePlan.Request) JSON.deserialize(job.Plan__c, DeepClonePlan.Request.class);
+        // What an admin forbids while a job runs holds for the rest of it. The records made before
+        // cannot be made to fit the new rule, so the whole job is taken back.
+        String rules = p.neverCopyObjects + '|' + p.neverCopyFields;
+        DeepClonePlan.loadRules(p);
+        if (rules != p.neverCopyObjects + '|' + p.neverCopyFields) {
+            throw new DeepCloneEngine.CloneException('An admin changed the rules for what may be copied while this clone was running. Preview again to clone with the new rules.');
+        }
         DeepClonePlan.Resolved r = DeepClonePlan.restore(p, w.nodes);
         if (!r.errors.isEmpty()) { throw new DeepCloneEngine.CloneException('The plan is no longer valid: ' + String.join(r.errors, ' | ')); }
         List<Id> created = ids(job.Created_Ids__c);
@@ -158,8 +240,11 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
                 for (Id sourceId : node.sourceIds) {
                     if (position < created.size()) { ctx.idMaps[copy].put(sourceId, created[position]); }
                     // The next piece of work: up to one part of records, all of one level.
-                    if (wanted && position >= (copying ? created.size() : w.finished) && units.size() < part && (level == -1 || level == n)) {
-                        level = n;
+                    if (wanted && position >= (copying ? created.size() : w.finished) && (level == -1 || (level == n && units.size() < part))) {
+                        if (level == -1) {
+                            level = n;
+                            fitPart((copying ? 'copy.' : 'link.') + n);
+                        }
                         units.add(new DeepCloneEngine.Unit(copy, sourceId));
                         if (!copying) { w.finished = position + 1; }
                     }
@@ -196,7 +281,10 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
         res.createdIds = created;
         res.warnings = w.warnings;
         DeepCloneEngine.warnAboutReturned(w.returned, res);
-        for (Integer c = 0; c < r.copies; c++) { res.rootIds.add(r.targetParentId != null ? r.targetParentId : created[c]); }
+        // Children copied into an existing record: that record is not new, so the job has no new top record.
+        if (r.targetParentId == null) {
+            for (Integer c = 0; c < r.copies; c++) { res.rootIds.add(created[c]); }
+        }
         for (Id recordId : created) {
             String name = String.valueOf(recordId.getSObjectType());
             if (!res.counts.containsKey(name)) {
@@ -206,30 +294,39 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
             res.counts.put(name, res.counts.get(name) + 1);
         }
         job.Status__c = 'Done';
-        job.New_Root_Id__c = res.rootIds[0];
+        job.Chain__c = null;
+        job.New_Root_Id__c = res.rootIds.isEmpty() ? null : res.rootIds[0];
         job.Record_Count__c = created.size();
         job.Result__c = DeepCloneRun.resultText(job.Name, r, res).left(32768);
         job.Work__c = null;
         update as system job;
-        tell(job.New_Root_Id__c, 'Deep clone done', job.Name + ': ' + created.size() + ' records were created.');
+        tell(r.targetParentId != null ? r.targetParentId : res.rootIds[0], 'Deep clone done', job.Name + ': ' + created.size() + ' records were created.');
     }
 
     // ---- undo -------------------------------------------------------------------------------
 
-    private static void startUndo(Id jobId, String name, String error) {
-        update as system new Clone_Job__c(Id = jobId, Status__c = 'Undoing', Error__c = error.left(30000),
-            Result__c = 'Clone job ' + name + ' failed. The records it had made are being deleted again. Reason: ' + error.left(30000));
+    private static void startUndo(Clone_Job__c job, String error) {
+        // The list of source records is of no use to an undo, and its room is needed for the undo's own notes.
+        update as system new Clone_Job__c(Id = job.Id, Status__c = 'Undoing', Error__c = error.left(30000), Work__c = JSON.serialize(new Work()),
+            Result__c = undoing(job.Name, null, error));
     }
 
-    private static void giveUp(Id jobId, String error) {
-        for (Clone_Job__c job : [SELECT Id, Name, Status__c, Work__c, Created_Ids__c, Error__c FROM Clone_Job__c WHERE Id = :jobId WITH SYSTEM_MODE]) {
-            if (job.Status__c == 'Running') {
-                startUndo(jobId, job.Name, error);
-            } else if (job.Status__c == 'Undoing') {
-                Work w = (Work) JSON.deserialize(job.Work__c, Work.class);
-                w.left.addAll(ids(job.Created_Ids__c));
-                fail(job, w);
-            }
+    /** Under the job's lock, and only for the chain that is still the job's own. */
+    private void giveUp(String error) {
+        Clone_Job__c job;
+        try {
+            job = ourJob(true);
+        } catch (QueryException e) {
+            return;
+        }
+        if (job == null) { return; }
+        if (job.Status__c == 'Running') {
+            startUndo(job, error);
+        } else {
+            Work w = (Work) JSON.deserialize(job.Work__c, Work.class);
+            w.left.addAll(ids(job.Created_Ids__c));
+            if (w.reason == null) { w.reason = error; }
+            fail(job, w);
         }
     }
 
@@ -237,9 +334,10 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
      * System mode: these are the job's own unfinished records, and a user who may create a record cannot
      * always delete it.
      */
-    private static void undoPart(Clone_Job__c job, Integer part) {
+    private void undoPart(Clone_Job__c job) {
         Work w = (Work) JSON.deserialize(job.Work__c, Work.class);
         List<Id> created = ids(job.Created_Ids__c);
+        if (!created.isEmpty()) { fitPart('undo.' + created[created.size() - 1].getSObjectType()); }
         List<Id> batch = new List<Id>();
         while (!created.isEmpty() && batch.size() < part &&
                (batch.isEmpty() || batch[0].getSObjectType() == created[created.size() - 1].getSObjectType())) {
@@ -252,26 +350,37 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
             if (error.getStatusCode() == StatusCode.ENTITY_IS_DELETED) { continue; }
             if (error.getStatusCode() == StatusCode.UNABLE_TO_LOCK_ROW) { throw new DeepCloneEngine.CloneException('UNABLE_TO_LOCK_ROW: ' + error.getMessage()); }
             w.left.add(batch[i]);
+            if (w.reason == null) { w.reason = error.getMessage(); }
         }
         // A contact cannot go while a case points at it. Try what is left once more, as long as that helps.
         if (created.isEmpty() && !w.left.isEmpty() && (w.leftBefore == null || w.left.size() < w.leftBefore)) {
             w.leftBefore = w.left.size();
+            w.reason = null;
             while (!w.left.isEmpty()) { created.add(w.left.remove(w.left.size() - 1)); }
         }
         job.Created_Ids__c = String.join(created, ',');
         job.Work__c = JSON.serialize(w);
-        if (created.isEmpty()) { fail(job, w); } else { update as system job; }
+        if (created.isEmpty()) {
+            fail(job, w);
+            return;
+        }
+        job.Result__c = undoing(job.Name, created.size() + w.left.size(), job.Error__c);
+        update as system job;
     }
 
+    /** Failed means nothing is left. Records that could not be deleted make it CleanupNeeded, and stay listed. */
     private static void fail(Clone_Job__c job, Work w) {
-        job.Status__c = 'Failed';
-        job.Error__c = job.Error__c + (w.left.isEmpty() ? '\nThe records it had made were deleted again.'
-            : '\n' + w.left.size() + ' records it had made could not be deleted. Their Ids are on the job, in Created Ids.');
-        job.Created_Ids__c = w.left.isEmpty() ? null : String.join(w.left, ',');
+        Boolean clean = w.left.isEmpty();
+        String leftOver = clean ? '' : 'Records it had made that could NOT be deleted and still exist: ' + w.left.size() +
+            (w.reason == null ? '' : ' (' + w.reason.abbreviate(300) + ')') + '. Their Ids are on the job, in Created Ids.';
+        job.Status__c = clean ? 'Failed' : 'CleanupNeeded';
+        job.Chain__c = null;
+        job.Error__c = job.Error__c + '\n' + (clean ? 'The records it had made were deleted again.' : leftOver);
+        job.Created_Ids__c = clean ? null : String.join(w.left, ',');
         job.Result__c = null;
         job.Work__c = null;
         update as system job;
-        tell(job.Id, 'Deep clone failed', job.Name + ': ' + job.Error__c.abbreviate(500));
+        tell(job.Id, clean ? 'Deep clone failed' : 'Deep clone failed, cleanup needed', job.Name + ': ' + (leftOver + ' ' + job.Error__c).trim().abbreviate(500));
     }
 
     // ---- helpers ----------------------------------------------------------------------------
@@ -285,6 +394,11 @@ public with sharing class DeepCloneBackground implements Queueable, Finalizer {
     private static String progress(String name, Integer done, Integer total) {
         return 'Clone job ' + name + ' is being copied in the background and is not done yet: ' + done + ' of ' + total + ' records so far.' +
             (done == total ? ' All records exist; the links between them are being checked and set.' : '');
+    }
+
+    private static String undoing(String name, Integer stillThere, String error) {
+        return 'Clone job ' + name + ' failed. The records it had made are being deleted again' +
+            (stillThere == null ? '' : ': ' + stillThere + ' are still there') + '. Reason: ' + (error == null ? '' : error.left(30000));
     }
 
     /** The result is on the job in any case, so a notification that cannot be sent is no reason to fail. */

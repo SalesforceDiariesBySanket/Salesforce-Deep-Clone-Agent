@@ -3,12 +3,14 @@
  *
  * Takes only the job number, so the plan cannot change between the user's confirmation and
  * the run. The job row is locked while it runs and leaves Draft exactly once:
- *   - a second call for the same job copies nothing and returns the first result;
+ *   - a second call for the same job copies nothing and returns the state of the job;
  *   - a failed run saves nothing (savepoint) and the job becomes Failed;
  *   - a run that breaks a Salesforce limit saves nothing and the job stays Draft, so that it can
  *     still run in the background;
- *   - a large plan starts in the background (DeepCloneBackground). Calling again shows its progress.
- * Only the user who made the preview can run it.
+ *   - a large plan starts in the background (DeepCloneBackground);
+ *   - a background job that has stopped is continued where it left off.
+ * Only the user who made the preview can run it. To look at a job without running it, there is
+ * DeepCloneStatus.
  */
 public with sharing class DeepCloneRun {
 
@@ -30,17 +32,17 @@ public with sharing class DeepCloneRun {
         @InvocableVariable(label='Ok' description='True when the records exist: this run created them, or an earlier run of the same job did.')
         public Boolean ok;
 
-        @InvocableVariable(label='Status' description='Done, Running (being copied in the background, not complete yet), Failed, TooHeavy (broke a Salesforce limit, nothing copied, can still run in the background), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound.')
+        @InvocableVariable(label='Status' description='Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), TooHeavy (broke a Salesforce limit, nothing copied, can still run in the background), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound.')
         public String status;
 
-        @InvocableVariable(label='New Record Id' description='Id of the new top record.')
+        @InvocableVariable(label='New Record Id' description='Id of the new top record. Empty when children were copied into an existing record: that record is not new.')
         public String newRecordId;
 
         @InvocableVariable(label='Result Message' description='What was created, with a link, or why the run failed.')
         public String resultMessage;
     }
 
-    @InvocableMethod(label='Run Deep Clone' description='Runs a draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing and returns its result or its progress.')
+    @InvocableMethod(label='Run Deep Clone' description='Runs a draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing; a background job that had stopped goes on where it left off.')
     public static List<Response> run(List<Request> requests) {
         List<Response> out = new List<Response>();
         for (Request q : requests) {
@@ -59,7 +61,7 @@ public with sharing class DeepCloneRun {
         List<Clone_Job__c> jobs;
         try {
             jobs = [
-            SELECT Id, Name, Status__c, Plan__c, Result__c, Error__c, New_Root_Id__c, Record_Count__c, Created_Ids__c, CreatedDate, LastModifiedDate
+            SELECT Id, Name, Status__c, Stopped__c, Plan__c, Result__c, Error__c, New_Root_Id__c, Record_Count__c, CreatedDate
             FROM Clone_Job__c
             WHERE Name = :num AND CreatedById = :me
             WITH SYSTEM_MODE
@@ -78,23 +80,15 @@ public with sharing class DeepCloneRun {
         }
         Clone_Job__c job = jobs[0];
 
-        if (job.Status__c == 'Done') {
-            resp.ok = true;
-            resp.status = 'Done';
-            resp.newRecordId = job.New_Root_Id__c;
-            resp.resultMessage = 'Clone job ' + job.Name + ' already ran earlier. Nothing was copied again.\n' + job.Result__c;
-            return resp;
-        }
-        if (job.Status__c == 'Running' || job.Status__c == 'Undoing') {
-            Boolean resumed = DeepCloneBackground.resumeIfStuck(job);
-            resp.status = 'Running';
-            resp.resultMessage = job.Result__c + (resumed ? ' It had stopped, so it was started again where it left off.' : '');
-            return resp;
-        }
-        if (job.Status__c == 'Failed') {
-            resp.status = 'Failed';
-            resp.resultMessage = 'Clone job ' + job.Name + ' failed earlier' + (String.isBlank(job.Created_Ids__c) ? ' and left nothing behind: ' : ': ') + job.Error__c +
-                '\nA failed job cannot be run again. Change the plan and preview again.';
+        if (job.Status__c != 'Draft') {
+            // Already started: nothing is copied a second time. A job that has stopped goes on where it left off.
+            Boolean resumed = DeepCloneBackground.resumeIfStopped(job);
+            DeepCloneStatus.State s = DeepCloneStatus.describe(job, job.Stopped__c && !resumed);
+            resp.ok = job.Status__c == 'Done';
+            resp.status = s.status;
+            resp.newRecordId = s.newRecordId;
+            resp.resultMessage = (resp.ok ? 'Clone job ' + job.Name + ' already ran earlier. Nothing was copied again.\n' : '') + s.message +
+                (resumed ? '\nIt had stopped. It has been started again and goes on where it left off.' : '');
             return resp;
         }
         Integer validMinutes = q.draftValidMinutes == null ? 0 : q.draftValidMinutes.intValue();
@@ -136,7 +130,7 @@ public with sharing class DeepCloneRun {
                 DeepCloneBackground.start(job, p, r);
                 resp.status = 'Running';
                 resp.resultMessage = 'Clone job ' + job.Name + ' has started in the background. It is NOT done yet. ' + r.total * r.copies +
-                    ' records will be created. The user gets a notification when it is done, and can ask for this job number to see how far it is.';
+                    ' records will be created. The user gets a notification when it is done, and can ask how far this job number is at any time.';
                 return resp;
             }
             DeepCloneEngine.Result res = DeepCloneEngine.run(r);
@@ -151,7 +145,7 @@ public with sharing class DeepCloneRun {
 
             resp.ok = true;
             resp.status = 'Done';
-            resp.newRecordId = job.New_Root_Id__c;
+            resp.newRecordId = job.New_Root_Id__c == null ? '' : job.New_Root_Id__c;
             resp.resultMessage = job.Result__c;
         } catch (Exception e) {
             Database.rollback(sp);
@@ -173,11 +167,13 @@ public with sharing class DeepCloneRun {
     }
 
     /** "clone-7", "7", "CLONE-0007" -> "CLONE-0007" */
-    private static String normalise(String jobNumber) {
+    public static String normalise(String jobNumber) {
         String digits = jobNumber == null ? '' : jobNumber.replaceAll('[^0-9]', '');
         if (digits == '') { return jobNumber == null ? '' : jobNumber.trim(); }
         return 'CLONE-' + digits.replaceFirst('^0+(?=.)', '').leftPad(4, '0');
     }
+
+    private static final Integer MAX_ROOT_LINES = 20;
 
     /**
      * No full URLs here: the agent platform masks them in replies. The Id and the path are
@@ -187,20 +183,27 @@ public with sharing class DeepCloneRun {
         List<String> out = new List<String>();
         out.add('Clone job ' + jobName + ' is done. ' + res.createdIds.size() + ' records were created.');
         if (r.targetParentId != null) {
-            out.add('The children were copied into the existing ' + r.rootObject + ' record with Id ' + r.targetParentId + '.');
+            out.add('The children were copied into the existing ' + r.rootObject + ' record with Id ' + r.targetParentId +
+                '. That record is NOT new: it was there before, and it must not be deleted to undo this clone.');
         } else {
+            // Many copies must not push the warnings out of the text: the first ones are named, the job lists them all.
+            List<Id> shown = new List<Id>();
+            for (Id rootId : res.rootIds) { if (shown.size() < MAX_ROOT_LINES) { shown.add(rootId); } }
             DeepClonePlan.ObjInfo info = DeepClonePlan.info(r.rootObject);
             Map<Id, String> names = new Map<Id, String>();
             if (info.nameField != null) {
                 for (SObject row : Database.queryWithBinds(
                         'SELECT Id, ' + info.nameField + ' FROM ' + r.rootObject + ' WHERE Id IN :ids',
-                        new Map<String, Object>{ 'ids' => res.rootIds }, AccessLevel.USER_MODE)) {
+                        new Map<String, Object>{ 'ids' => shown }, AccessLevel.USER_MODE)) {
                     names.put(row.Id, String.valueOf(row.get(info.nameField)));
                 }
             }
-            for (Id rootId : res.rootIds) {
+            for (Id rootId : shown) {
                 out.add('New ' + r.rootObject + ' record: ' + (names.containsKey(rootId) ? '"' + names.get(rootId) + '", ' : '') +
                     'Id ' + rootId + ', open it at /lightning/r/' + r.rootObject + '/' + rootId + '/view');
+            }
+            if (res.rootIds.size() > shown.size()) {
+                out.add('And ' + (res.rootIds.size() - shown.size()) + ' more new ' + r.rootObject + ' records.');
             }
         }
         for (String o : res.objectOrder) {
@@ -211,6 +214,7 @@ public with sharing class DeepCloneRun {
             for (String w : res.warnings) { out.add('- ' + w); }
         }
         out.add('Lookups to records outside the copied tree point at the same records as the source. The copies were saved as new records, so save-time automation ran on them.');
+        out.add('The Id of every record this job made is on the clone job, in Created Ids.');
         return String.join(out, '\n');
     }
 }
