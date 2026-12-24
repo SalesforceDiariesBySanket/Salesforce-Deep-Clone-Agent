@@ -52,6 +52,8 @@ public with sharing class DeepClonePlan {
         public Boolean byDefault = false;
         public String filter;
         public List<Id> sourceIds = new List<Id>();
+        /** Where the source records hang: one short hash for every LINK_GROUP of them, see linkHash. */
+        public List<String> links = new List<String>();
     }
 
     public class Resolved {
@@ -64,6 +66,11 @@ public with sharing class DeepClonePlan {
         public Integer total = 0;
         public List<Node> nodes = new List<Node>();
         public Set<Id> allSourceIds = new Set<Id>();
+        /**
+         * source record -> the record it hangs under in the plan. Filled when the plan is made; a background
+         * part fills it from the records it has compared with Node.links. A copy only goes under that parent.
+         */
+        public Map<Id, Id> parentOf = new Map<Id, Id>();
         /** record Id and time of its last change, so a run notices edits made after the preview */
         public List<String> stamps = new List<String>();
         /** lists the plan would copy by default, but that look empty or are closed to this user */
@@ -255,12 +262,38 @@ public with sharing class DeepClonePlan {
         return false;
     }
 
-    /** Which records a plan covers and when each was last changed, as a short hash. */
+    /** Which records a plan covers, what each one hangs under and when each was last changed, as a short hash. */
     public static String fingerprint(Resolved r) {
         List<String> parts = new List<String>(r.stamps);
         for (Id i : r.allSourceIds) { parts.add(i); }
+        for (Node n : r.nodes) { parts.addAll(n.links); }
         parts.sort();
         return EncodingUtil.convertToHex(Crypto.generateDigest('SHA-256', Blob.valueOf(String.join(parts, ','))));
+    }
+
+    /** How many records one hash in Node.links covers: one full part of a background copy. */
+    public static final Integer LINK_GROUP = 200;
+
+    /**
+     * One group of a level's records as a short hash: each record with the record it hangs under. The
+     * plan keeps these. A part of a background copy, minutes later, reads its group again and compares,
+     * so a record that was moved to another parent in the meantime does not land under the wrong copy.
+     */
+    public static String linkHash(List<Id> ids, Integer groupNo, Map<Id, Id> parentOf) {
+        String text = '';
+        for (Integer i = groupNo * LINK_GROUP; i < ids.size() && i < (groupNo + 1) * LINK_GROUP; i++) {
+            text += idText(ids[i]) + '>' + idText(parentOf.get(ids[i])) + ' ';
+        }
+        return EncodingUtil.convertToHex(Crypto.generateDigest('SHA-256', Blob.valueOf(text))).left(16);
+    }
+
+    /**
+     * The same record is written with 15 or with 18 characters, depending on where its Id came from: one
+     * read back from the saved work of a background job is written short, one from a query long. The
+     * first 15 are the record, so only those are compared.
+     */
+    private static String idText(Id recordId) {
+        return recordId == null ? '' : String.valueOf(recordId).left(15);
     }
 
     public static Boolean hasStamp(ObjInfo i) {
@@ -448,8 +481,9 @@ public with sharing class DeepClonePlan {
             List<String> unchecked = new List<String>();
             include.addAll(listsWithRecords(r, rootInfo, exclude, endings.keySet(), unwantedObjects, neverObjects, unchecked));
             if (!unchecked.isEmpty()) {
+                // Every name: a list that is not named here cannot be asked for.
                 r.warnings.add('Everything was asked for, but these related lists could not be checked for records and are NOT included: ' +
-                    shortList(unchecked) + '. To copy one of them, name it in includeChildren.');
+                    String.join(unchecked, ', ') + '. To copy one of them, name it in includeChildren.');
             }
             // The saved plan names the lists, so the run copies what the user has seen.
             if (req.includeAsked == null) { req.includeAsked = req.includeChildren; }
@@ -581,7 +615,7 @@ public with sharing class DeepClonePlan {
                 child.filter = filters.get(key);
                 if (filters.containsKey(key)) { usedPaths.add('filter:' + key); }
 
-                String q = 'SELECT Id' + (hasStamp(childInfo) ? ', LastModifiedDate' : '') + ' FROM ' + childName + ' WHERE ' + child.parentField + ' IN :ids';
+                String q = 'SELECT Id, ' + child.parentField + (hasStamp(childInfo) ? ', LastModifiedDate' : '') + ' FROM ' + childName + ' WHERE ' + child.parentField + ' IN :ids';
                 String quirk = quirkFilter(childName, childInfo);
                 if (quirk != null) { q += ' AND ' + quirk; }
                 if (child.filter != null) { q += ' AND (' + child.filter + ')'; }
@@ -612,8 +646,10 @@ public with sharing class DeepClonePlan {
                     }
                     r.allSourceIds.add(row.Id);
                     child.sourceIds.add(row.Id);
+                    r.parentOf.put(row.Id, (Id) row.get(child.parentField));
                     stamp(r, childInfo, row);
                 }
+                for (Integer g = 0; g * LINK_GROUP < child.sourceIds.size(); g++) { child.links.add(linkHash(child.sourceIds, g, r.parentOf)); }
                 if (taken > 0) { r.takenCount.put(key, taken); }
                 if (child.sourceIds.isEmpty()) { r.emptyPaths.add(key); }
                 if (child.sourceIds.isEmpty() && !asked) { continue; }
@@ -867,16 +903,22 @@ public with sharing class DeepClonePlan {
         Set<Schema.SObjectType> inTree = new Set<Schema.SObjectType>();
         for (Node n : r.nodes) { if (!n.sourceIds.isEmpty()) { inTree.add(info(n.objectName).token); } }
         Set<Id> earlier = new Set<Id>();
+        List<String> unchecked = new List<String>();
         for (Node n : r.nodes) {
-            if (n.depth > 0 && !n.sourceIds.isEmpty() && Limits.getQueries() <= 80) { warnAboutLinks(r, n, inTree, earlier); }
+            if (n.depth > 0 && !n.sourceIds.isEmpty() && !warnAboutLinks(r, n, inTree, earlier)) { unchecked.add(show(n.path)); }
             earlier.addAll(n.sourceIds);
+        }
+        if (!unchecked.isEmpty()) {
+            r.warnings.add('Whether the copies also show up on existing records, or keep pointing at original records, could not be checked for ' +
+                String.join(unchecked, ', ') + ': this plan is too wide for that.');
         }
     }
 
-    private static void warnAboutLinks(Resolved r, Node n, Set<Schema.SObjectType> inTree, Set<Id> earlier) {
+    /** False when it could not be checked. */
+    private static Boolean warnAboutLinks(Resolved r, Node n, Set<Schema.SObjectType> inTree, Set<Id> earlier) {
         if (n.objectName == 'ContentDocumentLink') {
             r.alsoLinked.add(show(n.path) + ': the copies show the SAME files, not copies of them. A new version of a file appears on both records.');
-            return;
+            return true;
         }
         ObjInfo i = info(n.objectName);
         Set<String> details = new Set<String>();
@@ -889,7 +931,8 @@ public with sharing class DeepClonePlan {
             if (isDetail) { details.add(f); }
             if (isDetail || intoTree) { fields.add(f); }
         }
-        if (fields.isEmpty()) { return; }
+        if (fields.isEmpty()) { return true; }
+        if (Limits.getQueries() > 80) { return false; }
         Map<String, Integer> outside = new Map<String, Integer>();
         Map<String, Integer> original = new Map<String, Integer>();
         try {
@@ -909,7 +952,7 @@ public with sharing class DeepClonePlan {
                 }
             }
         } catch (Exception e) {
-            return;
+            return false;
         }
         for (String o : outside.keySet()) {
             r.alsoLinked.add(show(n.path) + ': ' + (outside.get(o) * r.copies) + ' of the new records will also show up on existing ' + o + ' records.');
@@ -919,6 +962,7 @@ public with sharing class DeepClonePlan {
                 ', not at its copy. That field has to be filled when a record is created, and the record it points at is copied later. ' +
                 'Leave the list out, or give the field a value with setFields, if that is not wanted.');
         }
+        return true;
     }
 
     /**
@@ -987,15 +1031,17 @@ public with sharing class DeepClonePlan {
             if (more == null) { unchecked.add(show(n.path)); } else if (more) { hidden.add(show(n.path)); }
         }
         for (Node n : r.unseen.keySet()) {
-            for (String rel : look.withRecords(n, r.unseen.get(n))) { hidden.add(show(n.path == '' ? rel : n.path + '.' + rel)); }
+            Set<String> unknown = new Set<String>();
+            for (String rel : look.withRecords(n, r.unseen.get(n), unknown)) { hidden.add(show(n.path == '' ? rel : n.path + '.' + rel)); }
+            for (String rel : unknown) { unchecked.add(show(n.path == '' ? rel : n.path + '.' + rel)); }
         }
         if (!hidden.isEmpty()) {
             r.warnings.add('You do not have access to some records under ' + String.join(new List<String>(hidden), ', ') +
                 '. They are NOT copied. For a complete copy, someone with access to all of them has to run the clone.');
         }
         if (!unchecked.isEmpty()) {
-            r.warnings.add('Whether you can see every record could not be checked for ' + shortList(unchecked) +
-                ': this plan is too wide for that. Records you cannot see are NOT copied.');
+            r.warnings.add('Whether you can see every record could not be checked for ' + String.join(unchecked, ', ') +
+                '. Records you cannot see are NOT copied.');
         }
     }
 
@@ -1031,13 +1077,14 @@ public with sharing class DeepClonePlan {
             }
         }
 
-        public Set<String> withRecords(Node parent, List<Schema.ChildRelationship> rels) {
+        /** @param unknown filled with the lists that could not be checked */
+        public Set<String> withRecords(Node parent, List<Schema.ChildRelationship> rels, Set<String> unknown) {
             Map<String, Integer> found = new Map<String, Integer>();
             Map<String, Object> binds = new Map<String, Object>{ 'ids' => parent.sourceIds };
             for (Integer i = 0; i < rels.size(); i += 20) {
                 List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
                 for (Integer j = i; j < rels.size() && j < i + 20; j++) { batch.add(rels[j]); }
-                countChildren(parent.objectName, batch, binds, 1, found, new Set<String>(), 75, AccessLevel.SYSTEM_MODE);
+                countChildren(parent.objectName, batch, binds, 1, found, unknown, 75, AccessLevel.SYSTEM_MODE);
             }
             return found.keySet();
         }
@@ -1234,55 +1281,85 @@ public with sharing class DeepClonePlan {
 
         resolveNeverFields(r, objectsInTree);
 
-        for (String item : parseList(r.request.clearFields)) {
-            String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
-            String fld = item.contains('.') ? item.substringAfterLast('.') : item;
-            if (isIdleTemplateRule(r, objectsInTree, item, obj)) { continue; }
-            // A whole address or name: clear its parts.
-            ObjInfo i = obj == ROOT || objectsInTree.contains(obj) ? info(obj == ROOT ? r.rootObject : obj) : null;
-            Set<String> parts = i == null || i.settable.containsKey(fld) ? new Set<String>() : withLinked(i, fld);
-            if (!parts.isEmpty() && !(obj == ROOT && r.targetParentId != null)) {
-                if (!r.clearByObject.containsKey(obj)) { r.clearByObject.put(obj, new Set<String>()); }
-                r.clearByObject.get(obj).addAll(parts);
-                for (String part : parts) {
-                    if (isRequired(i.name.toLowerCase(), i.settable.get(part))) {
-                        r.errors.add('clearFields: ' + ruleName(r, obj, i.settable.get(part)) + ' is required, so it cannot be left out. Give it a value with setFields.');
-                    }
-                }
-                continue;
-            }
-            Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'clearFields', obj, fld);
-            if (fd == null) { continue; }
-            if (isRequired(obj == ROOT ? r.rootObject.toLowerCase() : obj, fd)) {
-                r.errors.add('clearFields: ' + ruleName(r, obj, fd) + ' is required, so it cannot be left out. Give it a value with setFields.');
-                continue;
-            }
-            if (!r.clearByObject.containsKey(obj)) { r.clearByObject.put(obj, new Set<String>()); }
-            r.clearByObject.get(obj).addAll(withLinked(info(obj == ROOT ? r.rootObject : obj), fld));
-        }
-
+        // What the request says about a field wins over what a template says about the same field of the
+        // same records, however each was written (Name, Account.Name, Contacts.Description). The two can
+        // only be compared here, where every name has been worked out. So the request's rules come first,
+        // and a rule of the template is left out where the request has spoken.
+        Set<String> templateRules = r.request.templateRules == null ? new Set<String>() : r.request.templateRules;
+        Set<String> spoken = new Set<String>();
         Map<String, String> sets = parsePairs(r.request.setFields, 'setFields', r.errors);
-        for (String item : sets.keySet()) {
-            String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
-            String fld = item.contains('.') ? item.substringAfterLast('.') : item;
-            if (isIdleTemplateRule(r, objectsInTree, item, obj)) { continue; }
-            Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'setFields', obj, fld);
-            if (fd == null) { continue; }
-            String raw = sets.get(item);
-            String objName = obj == ROOT ? r.rootObject.toLowerCase() : obj;
-            Set<String> never = r.neverByObject.get(objName);
-            String problem = never != null && never.contains(fld) && usesSource(raw)
-                ? 'an admin rule never copies the source value of this field. Give it a new value instead'
-                : placeholderProblem(info(objName), raw);
-            if (problem == null) { problem = valueProblem(fd, raw); }
-            if (problem != null) {
-                r.errors.add('setFields: "' + raw.abbreviate(80) + '" cannot be used for ' + ruleName(r, obj, fd) + ' (' + fd.getType() + '): ' + problem);
-                continue;
+        for (Boolean ofTemplate : new List<Boolean>{ false, true }) {
+            for (String item : parseList(r.request.clearFields)) {
+                if (templateRules.contains(item) != ofTemplate) { continue; }
+                String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
+                String fld = item.contains('.') ? item.substringAfterLast('.') : item;
+                if (isIdleTemplateRule(r, objectsInTree, item, obj)) { continue; }
+                // A whole address or name: clear its parts.
+                ObjInfo i = obj == ROOT || objectsInTree.contains(obj) ? info(obj == ROOT ? r.rootObject : obj) : null;
+                Set<String> parts = i == null || i.settable.containsKey(fld) ? new Set<String>() : withLinked(i, fld);
+                if (!parts.isEmpty() && !(obj == ROOT && r.targetParentId != null)) {
+                    parts = claim(r, obj, parts, spoken, ofTemplate);
+                    r.clearByObject.get(obj).addAll(parts);
+                    for (String part : parts) {
+                        if (isRequired(i.name.toLowerCase(), i.settable.get(part))) {
+                            r.errors.add('clearFields: ' + ruleName(r, obj, i.settable.get(part)) + ' is required, so it cannot be left out. Give it a value with setFields.');
+                        }
+                    }
+                    continue;
+                }
+                if (claim(r, obj, new Set<String>{ fld }, spoken, ofTemplate).isEmpty()) { continue; }
+                Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'clearFields', obj, fld);
+                if (fd == null) { continue; }
+                if (isRequired(obj == ROOT ? r.rootObject.toLowerCase() : obj, fd)) {
+                    r.errors.add('clearFields: ' + ruleName(r, obj, fd) + ' is required, so it cannot be left out. Give it a value with setFields.');
+                    continue;
+                }
+                r.clearByObject.get(obj).addAll(claim(r, obj, withLinked(info(obj == ROOT ? r.rootObject : obj), fld), spoken, ofTemplate));
             }
-            if (!r.setByObject.containsKey(obj)) { r.setByObject.put(obj, new Map<String, String>()); }
-            r.setByObject.get(obj).put(fld, raw);
+
+            for (String item : sets.keySet()) {
+                if (templateRules.contains(item) != ofTemplate) { continue; }
+                String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
+                String fld = item.contains('.') ? item.substringAfterLast('.') : item;
+                if (isIdleTemplateRule(r, objectsInTree, item, obj)) { continue; }
+                if (claim(r, obj, new Set<String>{ fld }, spoken, ofTemplate).isEmpty()) { continue; }
+                Schema.DescribeFieldResult fd = fieldFor(r, objectsInTree, 'setFields', obj, fld);
+                if (fd == null) { continue; }
+                String raw = sets.get(item);
+                String objName = obj == ROOT ? r.rootObject.toLowerCase() : obj;
+                Set<String> never = r.neverByObject.get(objName);
+                String problem = never != null && never.contains(fld) && usesSource(raw)
+                    ? 'an admin rule never copies the source value of this field. Give it a new value instead'
+                    : placeholderProblem(info(objName), raw);
+                if (problem == null) { problem = valueProblem(fd, raw); }
+                if (problem != null) {
+                    r.errors.add('setFields: "' + raw.abbreviate(80) + '" cannot be used for ' + ruleName(r, obj, fd) + ' (' + fd.getType() + '): ' + problem);
+                    continue;
+                }
+                r.setByObject.get(obj).put(fld, raw);
+            }
         }
         requireNeverFields(r);
+    }
+
+    /**
+     * The fields a rule may change. A rule of the request gets them all and is remembered: for its object,
+     * and for the record itself when that is a record of this object. A rule of a template gets the fields
+     * the request has not spoken about.
+     */
+    private static Set<String> claim(Resolved r, String obj, Set<String> fields, Set<String> spoken, Boolean ofTemplate) {
+        if (!r.clearByObject.containsKey(obj)) { r.clearByObject.put(obj, new Set<String>()); }
+        if (!r.setByObject.containsKey(obj)) { r.setByObject.put(obj, new Map<String, String>()); }
+        Boolean alsoRoot = obj == r.rootObject.toLowerCase() && r.targetParentId == null;
+        Set<String> out = new Set<String>();
+        for (String f : fields) {
+            if (ofTemplate && spoken.contains(obj + '.' + f)) { continue; }
+            out.add(f);
+            if (ofTemplate) { continue; }
+            spoken.add(obj + '.' + f);
+            if (alsoRoot) { spoken.add(ROOT + '.' + f); }
+        }
+        return out;
     }
 
     /**
@@ -1723,9 +1800,16 @@ public with sharing class DeepClonePlan {
     private static void ruleLines(Resolved r, String key, ObjInfo i, String who, List<String> lines) {
         Map<String, String> sets = r.setByObject.get(key);
         Set<String> clears = r.clearByObject.get(key);
+        // What is said about the record itself holds there; a rule for its object is for the other records.
+        Set<String> own = new Set<String>();
+        if (key != ROOT && key == r.rootObject.toLowerCase() && r.targetParentId == null) {
+            if (r.clearByObject.containsKey(ROOT)) { own.addAll(r.clearByObject.get(ROOT)); }
+            if (r.setByObject.containsKey(ROOT)) { own.addAll(r.setByObject.get(ROOT).keySet()); }
+        }
+        String others = who + ' other than the record itself';
         if (sets != null) {
             for (String f : sets.keySet()) {
-                lines.add('- ' + who + ' > ' + i.settable.get(f).getName() + ' is set to: ' + sets.get(f));
+                lines.add('- ' + (own.contains(f) ? others : who) + ' > ' + i.settable.get(f).getName() + ' is set to: ' + sets.get(f));
                 for (String old : replacedBy(i, f)) {
                     if (f.contains('country') && old.contains('state') && i.settable.containsKey(old) && (clears == null || !clears.contains(old)) &&
                         !sets.containsKey(old) && !sets.containsKey(old.contains('statecode') ? old.replace('statecode', 'state') : old.replace('state', 'statecode'))) {
@@ -1738,7 +1822,7 @@ public with sharing class DeepClonePlan {
             for (String f : clears) {
                 if (sets != null && sets.containsKey(f)) { continue; }
                 Schema.DescribeFieldResult fd = i.settable.get(f);
-                lines.add('- ' + who + ' > ' + fd.getName() + (hasDefault(fd) ?
+                lines.add('- ' + (own.contains(f) ? others : who) + ' > ' + fd.getName() + (hasDefault(fd) ?
                     ' is not copied (requested); Salesforce gives it its default value' : ' is left empty (requested)'));
             }
         }

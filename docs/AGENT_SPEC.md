@@ -1,6 +1,6 @@
 # Agent Spec: Deep_Clone_Agent
 
-Status: BUILT and DEPLOYED. Version 12 published and active (2026-12-24). The Coworker skill is deployed and in My Skills of the org user. The Deep Clone button is on the account, opportunity and case pages. Tested end to end, directly, through Coworker and from the button.
+Status: BUILT and DEPLOYED. Version 14 published and active (2026-12-24). The Coworker skill is deployed and in My Skills of the org user. The Deep Clone button is on the account, opportunity and case pages. Tested end to end, directly, through Coworker and from the button.
 Built and tested in one Developer Edition org.
 
 ## Purpose & Scope
@@ -27,8 +27,10 @@ Reached three ways, all using the same actions:
 5. **The agent repairs, the user decides.** After a failed run the agent proposes one specific plan change and asks. Two failed runs in a row end the attempt; a run that works resets the count.
 6. **Nothing silent.** A field change or an extra relationship is applied only when the user asked for it or agreed to it. The agent may suggest up to three changes that fit what the copy is for.
 7. **User-mode data access.** A user can only clone what they can read and create.
-8. **A question never copies.** Looking at a job is an action of its own that only reads. The run action is for a confirmation, or for a request to continue a job that has stopped, never for finding something out.
+8. **A question never copies.** Looking at a job is an action of its own that only reads. The run tool is for a confirmation and the continue tool for a request to go on with a job that was started before. Neither is for finding something out.
 9. **A template is a selection, not a permission.** It holds lists, field changes and filters. The record, the number of copies, the limits and the admin rules never come from a template.
+10. **One answer, one job.** A yes confirms the plan the user was just shown and nothing else. A job that has stopped goes on only when the user asks for that job. Starting and continuing are two tools with a fixed operation, and Apex refuses the wrong one.
+11. **The plan fixes which records are copied and where they hang; their other field values are read when they are copied.** A record that was deleted, moved to another parent or no longer fits its filter stops the clone. A record that was only edited is copied with its newer values, and the result says so.
 
 ## Subagent Map
 
@@ -47,7 +49,10 @@ flowchart TD
     J --> J1[Failed: nothing is left]
     J --> J2[CleanupNeeded: records left, listed on the job]
     I -->|nothing works on it any more| L[Stopped]
-    L -->|user asks to continue| E
+    L -->|user asks to continue that job| X[continue_clone: DeepCloneRun, operation continue]
+    X --> I
+    J2 -->|user asks to try the cleanup again| X
+    X -->|cleanup| J
     E -->|TooHeavy or limit error| K[offer the background]
     K -->|user agrees| I
     E -->|Failed| G[explain, propose one change]
@@ -63,7 +68,8 @@ flowchart TD
 | `job_number` | string | Job the last preview saved. |
 | `preview_ok` | boolean | True when the last preview saved a usable job. |
 | `previewed_this_turn` | boolean | The turn gate. Set by a preview, cleared in `after_reasoning`. |
-| `run_status` | string | Status of a run made in this turn: Done, Running, Undoing, Failed, CleanupNeeded, TooHeavy, TooSoon, Expired, Busy, NotFound. FailedCounted once counted. Emptied in `after_reasoning`, so it cannot colour the next answer. |
+| `run_status` | string | Status of a run made in this turn: Done, Running, Undoing, Stopped, Failed, CleanupNeeded, TooHeavy, TooSoon, Expired, Busy, NotFound. FailedCounted once counted. Emptied in `after_reasoning`, so it cannot colour the next answer. |
+| `continue_status` | string | Status the continue tool returned in this turn. Kept apart from `run_status`, so that asking to continue a job never counts as a failed run. Emptied in `after_reasoning`. |
 | `failed_runs` | number | Failed runs in a row. Capped at 2, reset by a run that works. |
 
 ## Actions & Backing Logic
@@ -71,11 +77,11 @@ flowchart TD
 | Tool in the subagent | Action | Target | Status |
 |---|---|---|---|
 | `preview_clone` | `preview_deep_clone` | `apex://DeepClonePreview` | EXISTS |
-| `run_clone` | `run_deep_clone` | `apex://DeepCloneRun` | EXISTS |
+| `run_clone`, `continue_clone` | `run_deep_clone` | `apex://DeepCloneRun` | EXISTS |
 | `check_clone` | `check_deep_clone` | `apex://DeepCloneStatus` | EXISTS |
 | `save_template`, `list_templates` | `clone_template` | `apex://DeepCloneTemplate` | EXISTS |
 
-The two template tools use one action. Each sets `operation` as a literal (`save` or `list`), so the model picks a tool by what the user asked and never types the operation.
+The two template tools use one action. Each sets `operation` as a literal (`save` or `list`), so the model picks a tool by what the user asked and never types the operation. The run and continue tools share an action in the same way (`start` or `continue`).
 
 ### preview_deep_clone
 
@@ -115,11 +121,15 @@ Input formats:
 
 ### run_deep_clone
 
-Inputs: `jobNumber` and `inBackground` (model), `draftValidMinutes` = 60 and `minReadSeconds` = 15 (literals). Outputs: `ok`, `status`, `newRecordId`, `resultMessage`.
+Inputs: `jobNumber` and `inBackground` (model), `operation` (literal: `start` in `run_clone`, `continue` in `continue_clone`), `draftValidMinutes` = 60 and `minReadSeconds` = 15 (literals). Outputs: `ok`, `status`, `newRecordId`, `resultMessage`.
 
-Status: Done, Running, Undoing, Failed, CleanupNeeded, TooHeavy, TooSoon, Expired, Busy or NotFound.
+Status: Done, Running, Undoing, Stopped, Failed, CleanupNeeded, Draft, TooHeavy, TooSoon, Expired, Busy or NotFound.
 
-A job that is no longer a draft is never copied again: the action returns its state, in the same words as the check action. The one thing it starts is a job that has stopped, which goes on where it left off. `newRecordId` is empty when children were copied into an existing record: that record is not new.
+- **start** runs a draft. A job that is no longer a draft is never copied again and never continued: the action returns its state, in the same words as the check action, and for a stopped job says that it changed nothing. No operation means start.
+- **continue** goes on with a job that has stopped (`Stopped__c`), where it left off, and starts the undo of a `CleanupNeeded` job again. It never starts a draft. On any other job nothing happens and the state is returned.
+- The job number may come with other text ("clone job 12", "CLONE-0012."), as long as the text holds exactly one number. Two numbers name no job.
+
+`newRecordId` is empty when children were copied into an existing record: that record is not new.
 
 ### check_deep_clone
 
@@ -131,7 +141,7 @@ Reads one job of the running user, or without a number their ten latest jobs. It
 
 Inputs: `operation` (literal), and for `save`: `jobNumber`, `templateName`, `note`, `replaceExisting`; for `list`: `forObject`. Outputs: `ok`, `message`.
 
-- **save** stores the selections of a job the user previewed: `includeChildren` (as asked, so "all" stays "all"), `excludeChildren`, `clearFields`, `setFields`, `childFilters`. A plan with none of these is refused. A name another user has for the same object is refused. The user's own template of that name is replaced only with `replaceExisting`, which the agent sets after the user agreed.
+- **save** stores the selections of a job the user previewed: `includeChildren` (as asked, so "all" stays "all"), `excludeChildren`, `clearFields`, `setFields`, `childFilters`. A plan with none of these is refused. A name another user has for the same object is refused. The user's own template of that name is replaced only with `replaceExisting`, which the agent sets after the user agreed. The answer says that everyone who can use the agent sees the template with its values. Before saving, the agent looks at the values of the plan and asks first when one looks as if it belongs to one person or one record. That is the model's judgement, not a filter.
 - **list** returns up to 50 templates with what each one holds, for all objects or one.
 
 ## Gating Logic
@@ -141,14 +151,14 @@ Inputs: `operation` (literal), and for `save`: `jobNumber`, `templateName`, `not
 | Turn gate | Agent Script | `run_clone` is `available when previewed_this_turn == False`. A preview and its run never share a turn. |
 | Read time | Apex, value from Agent Script | A job previewed less than `minReadSeconds` ago returns TooSoon and copies nothing. Coworker can fit two agent turns into one of its own, which the turn gate cannot see; measured, it did so in 8 seconds. |
 | Questions | Agent Script and Apex | Every question about a job goes to `check_clone`, whose Apex only reads. The instructions and the description of `run_clone` both say that it is never for a question, because on a draft it copies. |
-| Continue | Apex | `run_clone` on a started job starts work only when the job is stopped (`Stopped__c`), and gives it a new chain, so the old one can do nothing more. |
+| Start or continue | Agent Script and Apex | Two tools on one action, each with a literal `operation`. `start` runs a draft and changes nothing on any other job. `continue` gives a stopped job a new chain, so the old one can do nothing more, or starts the undo of a `CleanupNeeded` job again. It never starts a draft. |
 | Retry cap | Agent Script | `preview_clone` is `available when failed_runs < 2`. |
 | Job checks | Apex | The job must be Draft, created by the running user, not older than `draftValidMinutes`, and cover exactly the records the preview found, unedited since (Id and last modified date). Two runs at once: the second gets status Busy or the state of the job. |
 | Allowed objects, depth, record cap | Apex, values from Agent Script | Checked at preview and again at run. |
 | Clone rules | Apex, values from custom metadata | Read at preview, at run, and in every part of a background clone. When they differ, a draft returns Expired and a running clone is undone. |
 | Templates | Apex | Only selections are stored. They are merged into the request before the plan is worked out, so every check above applies to the merged plan. |
 
-The confirmation itself is the model's reading of the user's message. When the request comes through Coworker, the "wait for yes" step is in the skill text. The hard controls are the turn gate, the read time, the job checks, the limits and the clone rules. The read time is a time check, not proof that a person confirmed: a calling agent that waits longer than 15 seconds and then claims a yes is stopped only by its own instructions.
+The confirmation itself is the model's reading of the user's message, and so is the job a yes belongs to. The instructions say that a bare yes confirms only the plan shown in the last message, and only when that message asked nothing else. A preview therefore names a stopped job as a note, never as a question, and when it is not clear which job is meant the agent asks. When the request comes through Coworker, the "wait for yes" step is in the skill text. The hard controls are the turn gate, the read time, the job checks, the limits and the clone rules. The read time is a time check, not proof that a person confirmed: a calling agent that waits longer than 15 seconds and then claims a yes is stopped only by its own instructions.
 
 ## Engine rules (as built)
 
@@ -158,7 +168,8 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Business warnings, preview only:** won opportunities (unless the plan sets a stage), active duplicate rules for the objects in the plan, files that are shared rather than copied, and records the user cannot see. The last check runs in system mode and says only which related list is affected, never which records or how many. It does not use the user's filters, because a filter could be used to guess hidden values. It counts instead of reading rows, and when the plan is too wide to check a list, the preview names that list.
 - **Fields:** every field the user can set on create is copied. Formula, auto-number, roll-up and system fields are skipped. Unique and external ID fields are left empty and listed in the preview. Custom fields the user cannot read or set are listed as not copied.
 - **Lookups:** to the parent in the tree, the new parent. To another record in the tree, its copy (patched in a second pass when that copy does not exist yet, for example a parent case). To a record outside the tree, the same record as the source.
-- **Parent as planned:** a child is saved only under the copy of the parent it had in the plan. A source record that was moved to another parent, or lost its parent, after the plan was made stops the clone: a normal run rolls back, a background clone is undone.
+- **Parent as planned:** a child is saved only under the copy of the parent it had in the plan. The plan keeps one short hash for every 200 source records of a list: each record with the record it hangs under (`Node.links`). The hashes are part of the plan's fingerprint. A normal run holds each record against what its own walk found. A background part first reads the groups it takes from again and compares the hashes, then holds each record against what it has just read. A source record that was moved, also to another parent of the same plan, or lost its parent stops the clone: a normal run rolls back, a background clone is undone.
+- **Filters hold when a record is copied:** the rows of a part are read with the filter of their list. A record that no longer fits is treated like a deleted one, and the error names the filter.
 - **Order of levels:** a lookup that must be filled on create, or cannot be changed afterwards, can only point at a copy that already exists. A level with such a lookup to another level is copied after it, where the tree allows it. Where it does not, the preview warns how many copies will keep pointing at the original.
 - **Each source record is copied once,** on the first path that reaches it. A list asked for only below the second path is refused with the path to use when all its parents came through the first path, and gets a warning with the number when only some did.
 - **Blank stays blank:** an empty source field is written as empty, so Salesforce does not fill in the field's default value. A field in `clearFields` is not sent, so its default applies; the preview says which.
@@ -168,7 +179,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Junction copies that touch existing records** (contact roles on opportunities outside the clone, storefronts on existing marketing events) are listed in the preview under "Also linked to existing records".
 - **Copies are saved together:** rows are read once per level and all copies of a level are inserted in one call, so 20 copies cost the same queries as one.
 - **Copied into an existing record:** the job has no new top record. `New_Root_Id__c` and `newRecordId` stay empty, and the result says that the existing record must not be deleted to undo the clone.
-- **Result text:** names up to 20 new top records and counts the rest, so a job with many copies does not push its warnings out of the text.
+- **Result text:** names up to 20 new top records and counts the rest, so a job with many copies does not push its warnings out of the text. Warnings are added while they fit in 30,000 characters. When some do not fit, the text says how many, and its closing lines are never cut off.
 - **Refused at preview:** a placeholder for another field (`{Email}`) in a new value, a required field cleared, a value too long or of the wrong type, an Id of another object, a change to the parent link, a path both included and excluded, a path deeper than the limit, too many different related lists or rows for one transaction, a background plan whose list of records does not fit on the job.
 - **Admin rules:** a blocked object is left out with everything below it, and a request that asks for it gets a line saying so. A blocked field is not sent. The user may give it a new value, but not one built from the source (`{value}` or a date shift). A required field that is blocked needs a new value, or the preview refuses the plan. The link to the new parent is always set. Names that do not exist give a warning in the preview, except a field without an object: it cannot be told apart from a field that this tree simply does not have. Rules are read in system mode, so they also hold for a user who cannot see them. A draft previewed under other rules is refused.
 - **Linked fields:** some fields hold the same data twice. A rule, a cleared field or a new value on one of them covers the others:
@@ -194,17 +205,21 @@ The confirmation itself is the model's reading of the user's message. When the r
 - **Locks:** a part that cannot get its rows saves nothing, waits a minute and runs again.
 - **Giving up:** one counter. Five parts in a row that save nothing, or a limit broken by a single record, and the job is undone. Five is the number of times Salesforce lets a finalizer start a failed job again.
 - **Every part reads the admin rules again.** When they differ from the plan, the clone is undone: the records made before cannot be made to fit the new rule.
-- **Last pass:** lookups to records that had no copy yet are set once all records exist, and blocked fields are checked for values that came back.
+- **Every part checks its records first:** still there, still under the same parent (see Parent as planned), still inside the filter.
+- **Links:** right after a part has saved its records, every waiting lookup whose target has a copy by now is set, in the same transaction and from the same read as the other fields. Only a lookup to a record of a later part waits.
+- **Last pass:** once all records exist, each waiting source and its copy are read again. A link that is set is left alone. A blank one is filled from the source as it is then: a record of the clone gives its copy, a record outside gives itself. When a source or a copy is gone, or a link cannot be worked out, the clone is undone. It never ends as done with a link missing. Blocked fields are checked for values that came back.
+- **Warnings on the job:** at most 20, each up to 300 characters, then one line saying that there were more.
+- **A failed link update names its kind of error.** A locked row is therefore recognised as a lock: the part waits and runs again, it is not undone.
 - **Undo:** status `Undoing`. `Work__c` is emptied first: the list of source records is of no use to an undo, and the room is needed for its notes. Newest records first, one object at a time, in system mode, only Ids the job itself created. Records that cannot be deleted yet (a contact while a case points at it) are tried again after the rest, as long as that helps.
-- **End of an undo:** `Failed` when nothing is left. `CleanupNeeded` when records remain: their Ids stay in `Created_Ids__c`, the reason is in `Error__c`, and the agent never offers to run or preview that clone again as if nothing had happened.
-- **Stopped:** the formula field `Stopped__c` is true for a Running or Undoing job without a chain, or without a change for 10 minutes. A chain that cannot start its next part clears `Chain__c` and notifies the user. Nothing restarts a stopped job by itself: its user asks to continue it, through the agent or through Coworker. The list view **Needs attention** on the Clone Jobs tab shows stopped jobs and jobs that need cleanup.
+- **End of an undo:** `Failed` when nothing is left. `CleanupNeeded` when records remain: their Ids stay in `Created_Ids__c`, the reason is in `Error__c`, and the agent never offers to run or preview that clone again as if nothing had happened. Continuing such a job starts the undo again with the records that are left. A record that is already gone counts as deleted, so after a clean-up by hand, or once the cause is gone, the job ends as `Failed`.
+- **Stopped:** the formula field `Stopped__c` is true for a Running or Undoing job without a chain, or without a change for 10 minutes. A chain that cannot start its next part clears `Chain__c` and notifies the user. A job that has only been quiet for 10 minutes is reported as most likely stopped, because a slow queue looks the same. Continuing is safe in both cases: the chain token keeps a late part from copying anything twice. Nothing restarts a stopped job by itself: its user asks to continue it, through the agent or through Coworker. The list view **Needs attention** on the Clone Jobs tab shows stopped jobs and jobs that need cleanup.
 - **End:** a custom notification (`Deep_Clone`) to the user: done, failed, cleanup needed, or stopped.
 
 ## Templates (`DeepCloneTemplate`, `Clone_Template__c`)
 
 - **What is stored:** `Object__c`, a note, and `Plan__c`: the five selection inputs as JSON. Nothing else of a plan.
-- **Merge:** the template's selections go under the request. A list the request leaves out is not brought back by the template, with everything below it. A list the request copies or filters is not left out by the template. A field the request sets is not emptied by the template, and the other way round. For the same field or path the request's value wins.
-- **Which one:** by name and object. The user's own template first, otherwise the one changed last.
+- **Merge:** the template's selections go under the request. A list the request leaves out is not brought back by the template, with everything below it. A list the request copies or filters is not left out by the template. A field the request sets is not emptied by the template, and the other way round. For the same field or path the request's value wins. The two are compared after every name has been worked out, so `Name`, `Account.Name` and `Contacts.Description` are recognised as the same field of the same records, however each side wrote them. A rule of the request for the record itself leaves the template's rule for the other records of that object in place, and the summary then says "other than the record itself".
+- **Which one:** by name and object. The user's own template when they have exactly one of that name, otherwise the only one of that name. Templates that cannot be told apart are refused, with their owners' names. The agent keeps names apart when it saves; the database has no unique key for them.
 - **Then a normal preview:** limits, allowed objects, admin rules, access and warnings apply to the merged plan. The summary names the template. The job keeps the merged plan, so a template that changes later does not change a plan the user has seen.
 - **Access:** read and written by Apex in system mode; access to the class comes with the permission set. The object is public read-only, so the owner or an admin renames or deletes a template on the Clone Templates tab. The permission set gives no right to create a template by hand: its content only ever comes from a plan the engine has checked.
 
@@ -228,6 +243,9 @@ The confirmation itself is the model's reading of the user's message. When the r
 - The plan is worked out in one transaction, at preview and again at run. A tree that is too wide for that is refused with a message, not planned in the background.
 - A draft keeps the limits and allowed objects it was previewed with for up to `draftValidMinutes`.
 - A stopped job waits for its user. There is no scheduled job that restarts it.
+- A lookup that waits for a later part is read again at the end. If someone changed it on the source in between, the copy gets the newer value.
+- Every background part walks the job's whole list of records to find its place. Measured at 5,000 records: about 150 ms of the 60 seconds of CPU a part may use.
+- An Id that was read back from the saved work of a job is written with 15 characters where one from a query has 18. Ids are therefore compared as Ids, or by their first 15 characters, never as text.
 - The agent platform masks anything shaped like a web address in replies, including `Account.Name` and `Contacts.Events`. Summaries and results therefore use ` > ` between names and give a record Id and a `/lightning/r/...` path, never a full URL.
 - In the chat, a record page does not pass its record to the agent or the skill. The user gives the Id, the link or a name, or uses the button.
 - The button depends on undocumented URL parameters of Coworker.
@@ -242,7 +260,7 @@ The confirmation itself is the model's reading of the user's message. When the r
 | CustomObject | `Clone_Job__c` (14 fields, list views All and Needs attention), `Clone_Template__c` (3 fields, list view All) |
 | CustomTab | `Clone_Job__c`, `Clone_Template__c` |
 | Custom metadata type | `Clone_Rule__mdt` (4 fields, a validation rule, a list view) |
-| Custom metadata records | `Example_Asset`, `Example_Account_Revenue`, `Example_Email`, all inactive |
+| Custom metadata records | `Example_Asset`, `Example_Account_Revenue`, `Example_Email`, all inactive. In the repository they are in the `examples` folder, outside the setup, so installing a newer version never switches a rule off |
 | Layout | `Clone_Job__c-Clone Job Layout`, `Clone_Template__c-Clone Template Layout`, `Clone_Rule__mdt-Clone Rule Layout` |
 | LightningComponentBundle | `deepCloneButton` |
 | QuickAction | `Account.Deep_Clone`, `Opportunity.Deep_Clone`, `Case.Deep_Clone` |
@@ -287,4 +305,16 @@ The confirmation itself is the model's reading of the user's message. When the r
   11. Admin rules had different lifetimes: every background part reads them again.
   12. Long results could lose their warnings: up to 20 top records are named, and the skill is told to drop no warning.
 - **Suggestions of the review that were not taken, and why:** separate work-item and Id-mapping objects (the state fits on the job up to the 5,000-record cap, and a plan that does not fit is refused); a scheduled watchdog (a stopped job is visible, its user is told, and one sentence continues it; a scheduler can be added later without changing anything else); a stored approval record (the yes stays the model's reading, backed by the turn gate, the read time and the read-only check action); planning in the background (a tree too wide to plan in one go is refused with a message); a new policy version for drafts when limits change (a draft is valid for at most 60 minutes).
-- **Not yet tested:** an org with much real automation, installing into a second org, the Agentforce panel by hand. In version 12, waiting for a locked record is covered by the Apex tests only (a live attempt to hold the lock did not make a part wait), and the largest live clone had 1,353 records.
+- **Version 13, 2026-12-24, after a second review, of version 12:** 117 Apex tests, 93% coverage (Plan 91, Engine 93, Background 95, Run 94, Preview 96, Status 98, Template 100). The setup's deploy command was run for real from the repository copy with all six test classes: 53 components, 117 tests passed. Live, background: three jobs whose first part was aborted showed as stopped after 10 minutes; `start` on a stopped job changed nothing and `continue` started it again; a contact moved between two child accounts of the plan while its job was stopped (the clone went on, stopped with the reason and left nothing); an open deal of a filtered plan won while its job was stopped (stopped, named the filter, left nothing); a stopped job continued to the end with every link inside its copy; 1,501 records (1,200 contacts that each report to the next one, 300 cases that point at contacts) in 75 seconds and 18 parts, every manager and every contact inside the copy. Live, with the agent, traces read: a new plan while an older job was stopped (the plan named it as a note, "yes" called the run with `start` for the new job only, the old job went on when asked for by its number); a template with an email address in it (the agent named the address, said that others will see it, and saved only after a yes); a preview, a run and "run that same job again". Live, through Coworker with the new skill text: the same two-job conversation, with a bare "Yes" that ran only the new plan, and the old job continued after its own question. All 30 records of the six small jobs were checked, no link pointed outside its copy, and every test record was deleted. Also checked: an example rule switched on in the org stayed on through the setup's deploy command; the skill installer against ten scripted answers; the time one part spends finding its place in a job of 5,000 records (about 150 ms).
+- **Found and fixed in that round:** an Id read back from the saved work of a job is written with 15 characters where one from a query has 18. The first draft of the new parent check compared them as text, so every background part that copies child records would have stopped the clone with a false "moved to another parent". The Apex tests caught it (16 of them failed) before any live run. The agent version published first (13) answered "run that same job again" with a new plan instead of saying that the job had already run; one sentence in the instructions fixed that, and version 14 is the active one.
+- **The seven findings of the second review, and what answers them:**
+  1. A child moved between two parents of the plan landed under the wrong copy: the plan keeps where every record hangs (`Node.links`), each background part reads its groups again and compares, and a record is saved only under the copy of that parent.
+  2. A deal that was won during a background clone was still copied: the rows of a part are read with the filter of their list.
+  3. A link could vanish while the job said done: links are set with the record where the target exists, the rest are filled at the end from the source, and a link that cannot be set undoes the clone.
+  4. One "yes" could confirm a plan and continue an old job: two tools with a fixed operation, Apex that refuses the wrong one, a stopped job named as a note only, and one question per reply.
+  5. Repeating the setup's deploy command switched example rules off: the examples are outside the setup, in their own folder, deployed once on request.
+  6. A template's value could beat the user's when the field was written differently: request and template are compared after every name has been worked out, and the request wins.
+  7. A job stayed in Needs attention after a clean-up by hand: continuing it runs the undo again, records that are gone count as deleted, and the job closes as Failed. The clean-up script does that itself when the job's own user runs it.
+- **Smaller points of the same review:** a job number written with other text is read when it holds exactly one number; a job keeps at most 20 short warnings and says when there were more; a result never drops a warning without saying so; a quiet job is called "most likely stopped"; saving a template says who will see it, and the agent asks before it saves a value that looks personal; two templates of one name are refused, not guessed; the skill passes `target_parent` and finds a case by its number; the skill installer stops on an unexpected answer.
+- **Suggestions of the second review that were not taken, and why:** a stored state for every waiting link, or undoing the clone when a waiting link's source changed (links are set in the same part where possible; the few that wait take the source's value at the end, which is the same rule as for every other field of a record copied late); a stored approval record (the yes stays the model's reading; what code can decide, start or continue, it now decides); a unique key for template names (names are kept apart when saving, and a clash is refused when used); refusing a job number that comes with other text (people and Coworker write "clone job 12"; two numbers are refused).
+- **Not yet tested:** an org with much real automation, installing into a second org, the Agentforce panel by hand. In version 13, three things are covered by the Apex tests only: trying the cleanup of a failed job again, a link that waits while its source changes, and waiting for a locked record. The largest live clone of version 13 had 1,501 records (version 11: 4,402), and a clone of exactly 5,000 records was not run.

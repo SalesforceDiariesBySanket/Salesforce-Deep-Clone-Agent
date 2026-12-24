@@ -212,6 +212,63 @@ private class DeepCloneRunTest {
     }
 
     @isTest
+    static void shouldReadOneJobNumber_HoweverItIsWritten() {
+        Test.startTest();
+        List<String> read = new List<String>{
+            DeepCloneRun.normalise('7'), DeepCloneRun.normalise('clone-7'), DeepCloneRun.normalise(' CLONE-0007 '),
+            DeepCloneRun.normalise('clone job CLONE-0007.'), DeepCloneRun.normalise('CLONE-12345') };
+        String two = DeepCloneRun.normalise('CLONE-0012 (3 copies)');
+        String none = DeepCloneRun.normalise('the last one');
+        Test.stopTest();
+        Assert.areEqual(new List<String>{ 'CLONE-0007', 'CLONE-0007', 'CLONE-0007', 'CLONE-0007', 'CLONE-12345' }, read, 'One number names one job.');
+        Assert.areEqual('CLONE-0012 (3 copies)', two, 'Two numbers are never put together into the number of another job.');
+        Assert.areEqual('the last one', none, 'No number, no job.');
+    }
+
+    @isTest
+    static void shouldNameNoJob_WhenTheTextHoldsMoreThanOneNumber() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        DeepClonePreview.Response p = DeepCloneTestData.preview(q);
+        Assert.isTrue(p.ok, p.summary);
+        String text = 'Batch 0, job ' + p.jobNumber;
+        Test.startTest();
+        DeepCloneRun.Response ran = DeepCloneTestData.run(text, 0);
+        DeepCloneStatus.Response checked = DeepCloneTestData.check(text);
+        DeepCloneTemplate.Response saved = DeepCloneTestData.saveTemplate(text, 'From two numbers', false);
+        Test.stopTest();
+        assertNothingCopied(ran, 'NotFound');
+        Assert.areEqual('NotFound', checked.status, checked.resultMessage);
+        Assert.isFalse(saved.ok, saved.message);
+        Assert.areEqual('Draft', DeepCloneTestData.check(p.jobNumber).status, 'The draft is untouched.');
+    }
+
+    @isTest
+    static void shouldStartNothing_WhenADraftIsAskedToContinue() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        Test.startTest();
+        DeepCloneRun.Response r = DeepCloneTestData.continueJob(p.jobNumber);
+        Test.stopTest();
+        assertNothingCopied(r, 'Draft');
+        Assert.isTrue(r.resultMessage.contains('was never started'), r.resultMessage);
+        Assert.areEqual('Draft', DeepCloneTestData.check(p.jobNumber).status, 'Going on with a job never starts a plan.');
+        Assert.areEqual('Done', DeepCloneTestData.run(p.jobNumber, 0).status, 'The plan still runs when it is confirmed.');
+    }
+
+    @isTest
+    static void shouldContinueNothing_WhenTheJobIsFinished() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
+        DeepCloneRun.Response first = DeepCloneTestData.run(p.jobNumber, 0);
+        Test.startTest();
+        DeepCloneRun.Response r = DeepCloneTestData.continueJob(p.jobNumber);
+        Test.stopTest();
+        Assert.areEqual('Done', r.status, r.resultMessage);
+        Assert.isTrue(r.resultMessage.contains('Nothing was continued'), r.resultMessage);
+        Assert.areEqual(first.newRecordId, r.newRecordId, 'It reports the job as it is.');
+        Assert.areEqual(2, [SELECT COUNT() FROM Account], 'The original and one copy.');
+    }
+
+    @isTest
     static void shouldRefuse_WhenTheJobDoesNotExist() {
         Test.startTest();
         DeepCloneRun.Response r = DeepCloneTestData.run('CLONE-999999', 0);
@@ -239,5 +296,22 @@ private class DeepCloneRunTest {
         assertNothingCopied(r, 'Failed');
         Assert.isTrue(r.resultMessage.contains('Email'), 'The reason names the field: ' + r.resultMessage);
         Assert.areEqual('Failed', DeepCloneTestData.run(p.jobNumber, 0).status, 'A failed job cannot run again.');
+    }
+
+    @isTest
+    static void shouldSayHowManyWarningsWereLeftOut_WhenTheyDoNotFit() {
+        DeepClonePlan.Resolved r = new DeepClonePlan.Resolved();
+        r.rootObject = 'Account';
+        r.targetParentId = [SELECT Id FROM Account WHERE Name = 'Clone Source'].Id;
+        DeepCloneEngine.Result res = new DeepCloneEngine.Result();
+        for (Integer i = 0; i < 400; i++) { res.warnings.add('Warning ' + i + ' ' + 'x'.repeat(100)); }
+        Test.startTest();
+        String text = DeepCloneRun.resultText('CLONE-0001', r, res);
+        Test.stopTest();
+        Assert.isTrue(text.length() <= 32768, 'The text fits in the field: ' + text.length());
+        Assert.isTrue(text.contains('- Warning 0 '), 'The first warnings are there.');
+        Assert.isFalse(text.contains('- Warning 399 '), 'The last ones did not fit.');
+        Assert.isTrue(text.contains(' more warnings than fit in this text.'), 'It says so.');
+        Assert.isTrue(text.endsWith('is on the clone job, in Created Ids.'), 'The closing lines are not cut off.');
     }
 }

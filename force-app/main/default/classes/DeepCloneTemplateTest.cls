@@ -60,6 +60,7 @@ private class DeepCloneTemplateTest {
         Assert.isTrue(r.ok, r.message);
         Assert.isTrue(r.message.contains('copies also Contacts'), r.message);
         Assert.isTrue(r.message.contains('sets name to {value} (Renewal)'), r.message);
+        Assert.isTrue(r.message.contains('Everyone who can use the Deep Clone Agent can see and use this template'), 'A template is shared, and the answer says so: ' + r.message);
         Clone_Template__c saved = [SELECT Object__c, Plan__c, OwnerId FROM Clone_Template__c WHERE Name = 'Renewal' WITH SYSTEM_MODE];
         Assert.areEqual('Account', saved.Object__c, 'A template is for one object.');
         Assert.areEqual(UserInfo.getUserId(), saved.OwnerId, 'It belongs to the user who saved it.');
@@ -181,6 +182,69 @@ private class DeepCloneTemplateTest {
         Assert.isTrue(p.summary.contains('Contacts (Contact): 2 [requested]'), 'From the template: ' + p.summary);
         Assert.isTrue(p.summary.contains('Cases (Case): 2 [requested]'), 'Added by the request: ' + p.summary);
         Assert.isTrue(p.summary.contains('Name is set to: Another name'), 'The name of the request: ' + p.summary);
+    }
+
+    @isTest
+    static void shouldLetTheRequestWin_WhenItNamesTheObjectAndTheTemplateDoesNot() {
+        makeTemplate('Renewal', renewal());
+        DeepClonePreview.Request q = plan();
+        q.setFields = 'Account.Name=FY28';
+        DeepClonePreview.Response p = previewWith('Renewal', q);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isFalse(p.summary.contains('(Renewal)'), 'The name of the template is gone from the plan: ' + p.summary);
+        DeepCloneRun.Response r = DeepCloneTestData.run(p.jobNumber, 0);
+        Assert.areEqual('Done', r.status, r.resultMessage);
+        Account copy = [SELECT Name, Description FROM Account WHERE Id = :r.newRecordId];
+        Assert.areEqual('FY28', copy.Name, 'Account > Name is the name of this account too, so the request wins.');
+        Assert.isNull(copy.Description, 'What the request did not speak about stays as the template says.');
+    }
+
+    @isTest
+    static void shouldLetTheRequestWin_WhenItNamesTheListAndTheTemplateTheObject() {
+        DeepClonePreview.Request t = plan();
+        t.includeChildren = 'Contacts';
+        t.setFields = 'Contact.Description=Renewal';
+        makeTemplate('Renewal', t);
+        DeepClonePreview.Request q = plan();
+        q.clearFields = 'Contacts.Description';
+        DeepClonePreview.Response p = previewWith('Renewal', q);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('Description is left empty (requested)'), 'The plan shows what the request asked for: ' + p.summary);
+        DeepCloneRun.Response r = DeepCloneTestData.run(p.jobNumber, 0);
+        Assert.areEqual('Done', r.status, r.resultMessage);
+        List<Contact> copies = [SELECT Description FROM Contact WHERE AccountId = :r.newRecordId];
+        Assert.areEqual(2, copies.size(), 'The template still copies both contacts.');
+        for (Contact c : copies) { Assert.isNull(c.Description, 'Contacts > Description and Contact > Description are the same field.'); }
+    }
+
+    @isTest
+    static void shouldKeepTheTemplateForOtherRecords_WhenTheRequestIsAboutTheRecordItself() {
+        DeepClonePreview.Request t = plan();
+        DeepCloneTestData.save(new List<SObject>{ new Account(Name = 'Clone Branch', ParentId = t.sourceRecord) });
+        t.includeChildren = 'ChildAccounts';
+        t.setFields = 'Account.Description=From the template';
+        makeTemplate('Branches', t);
+        DeepClonePreview.Request q = plan();
+        q.setFields = 'Description=Only this one';
+        DeepClonePreview.Response p = previewWith('Branches', q);
+        Assert.isTrue(p.ok, p.summary);
+        Assert.isTrue(p.summary.contains('the record itself > Description is set to: Only this one'), p.summary);
+        Assert.isTrue(p.summary.contains('Account (all 2) other than the record itself > Description is set to: From the template'), 'The plan says where each rule holds: ' + p.summary);
+        DeepCloneRun.Response r = DeepCloneTestData.run(p.jobNumber, 0);
+        Assert.areEqual('Done', r.status, r.resultMessage);
+        Assert.areEqual('Only this one', [SELECT Description FROM Account WHERE Id = :r.newRecordId].Description, 'What is said about the record itself holds there.');
+        Assert.areEqual('From the template', [SELECT Description FROM Account WHERE ParentId = :r.newRecordId].Description, 'The account below it follows the template.');
+    }
+
+    @isTest
+    static void shouldRefuse_WhenTwoTemplatesHaveTheName() {
+        makeTemplate('Renewal', renewal());
+        // Saving refuses a name that is taken. A rename on the Clone Templates tab can still make two of them.
+        insert as system new Clone_Template__c(Name = 'Renewal', Object__c = 'Account', Plan__c = '{"includeChildren":"Cases"}');
+        DeepClonePreview.Response p = previewWith('Renewal', plan());
+        Assert.isFalse(p.ok, 'Nobody can tell which one is meant, so nothing is guessed: ' + p.summary);
+        Assert.isTrue(p.summary.contains('more than one clone template "Renewal" for Account'), p.summary);
+        Assert.areEqual(1, [SELECT COUNT() FROM Clone_Job__c WITH SYSTEM_MODE], 'Only the job the first template was saved from.');
     }
 
     @isTest

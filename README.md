@@ -82,8 +82,10 @@ Up to 500 records are copied at once, while you wait. A larger copy, up to 5,000
 - Ask "how far is CLONE-0128?" at any time. Asking only looks: it never starts or repeats a copy. You also get a Salesforce notification when it's done or has failed.
 - About 2,500 records took under 2 minutes in the test org. Automation in your org makes it slower.
 - Until it's done, the copy can be seen but isn't complete.
+- Each record is checked again when its turn comes. If it was deleted, moved to another parent, or no longer matches your filter, the copy stops.
 - If it can't finish, the records it made are deleted again. If one of them can't be deleted, the job says **Cleanup needed** and lists it. Emails that your automation has already sent can't be taken back.
 - If it stops halfway, for example because an admin aborted it, the agent tells you. Say "continue CLONE-0128" and it goes on where it stopped.
+- A yes to a new plan runs that plan only. An older job that stopped goes on only when you ask for it by its number.
 
 If your org's automation is too heavy for a normal copy, nothing is saved and the agent offers to run the same plan in the background.
 
@@ -104,8 +106,9 @@ A template saves the choices of a plan, so you don't have to type them again: wh
 | Use one and change something | "…with the template Renewal, but call the copy Harborview FY28" |
 | See them | "Which clone templates are there?" |
 
-- A template is for one object, such as Account. Everyone who can clone can use it.
-- What you ask for on top of a template wins.
+- A template is for one object, such as Account.
+- Everyone who can clone can see and use it, with the values in it. The agent asks first before it saves a value that looks personal, such as an email address.
+- What you ask for on top of a template wins, however you write the field.
 - A plan made from a template is checked like any other plan. You still see it and say yes.
 - A plan also tells you which templates exist for that kind of record.
 - To rename or delete your own templates, open the **Clone Templates** tab.
@@ -139,7 +142,7 @@ The last three come from the demo org. Replace them with your own objects, or re
 **3. Deploy the code**
 
 ```bash
-sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/tabs --source-dir force-app/main/default/customMetadata --source-dir force-app/main/default/notificationtypes --source-dir force-app/main/default/lwc --source-dir force-app/main/default/quickActions
+sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/tabs --source-dir force-app/main/default/notificationtypes --source-dir force-app/main/default/lwc --source-dir force-app/main/default/quickActions
 ```
 
 **4. Turn on the agent**
@@ -177,6 +180,10 @@ The setup created an action called **Deep Clone** for accounts, opportunities an
 
 If your record page uses Dynamic Actions, add **Deep Clone** in the Lightning App Builder instead. For another object, see the [reference](docs/REFERENCE.md#the-button).
 
+**Updating later**
+
+Download the newer version and repeat steps 3, 4 and 5, and step 6 if you use Coworker. Your clone rules, templates and clone jobs stay as they are.
+
 ## How to test it
 
 ### 1. Run the quick check
@@ -197,7 +204,7 @@ It uses your newest account. To test another record, put its Id at the top of [s
 
 ### 2. Run the Apex tests
 
-101 tests, covering 93% of the code. They create their own data and leave nothing behind.
+117 tests, covering 93% of the code. They create their own data and leave nothing behind.
 
 ```bash
 sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --code-coverage --result-format human --wait 10
@@ -233,7 +240,7 @@ Put the job number, such as `CLONE-0277`, at the top of [delete_clone.apex](scri
 sf apex run -o myorg -f scripts/delete_clone.apex
 ```
 
-It deletes the records that job created, up to 2,000 at a time. Run it again until it says "Nothing is left". Anything you added to the copy yourself may go with it.
+It deletes the records that job created, up to 2,000 at a time. Run it again until it says "Nothing is left". Anything you added to the copy yourself may go with it. A job that said **Cleanup needed** then closes, if you are the user who made it. If you aren't, that user closes it by saying "continue" with the job number to the agent.
 
 ## Choose what is never copied
 
@@ -255,7 +262,15 @@ Use API names, such as `Tax_Number__c`. To pause a rule, untick **Active**.
 
 ![The three example rules in Setup, switched on](docs/images/9-clone-rules.png)
 
-These three examples come with the setup, but they are switched **off**. Nothing is blocked until you tick **Active** or add your own rule. With them on, a plan looks like this:
+To get these three examples, run this once. They arrive switched **off**: nothing is blocked until you tick **Active** or add your own rule.
+
+```bash
+sf project deploy start -o myorg --source-dir examples
+```
+
+Run it only once. Running it again switches the three examples off again. The setup itself never changes a rule, so updating later is safe.
+
+With the examples switched on, a plan looks like this:
 
 ![A plan that names the blocked email, revenue and assets](docs/images/10-rules-in-plan.png)
 
@@ -274,7 +289,9 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 | "The records to copy have changed since…" or "An admin changed the rules…" | Someone added, removed or edited a record, or changed a rule, after your plan. Ask for a new plan |
 | "Too many SOQL queries" | Your org's automation is too heavy for one go. Nothing was copied. Say yes when the agent offers the background |
 | A background copy seems stuck | Ask the agent how far the job is. If it has stopped, the agent says so. Say "continue" and it goes on where it stopped |
-| "Cleanup needed" on a job | The copy failed and some of its records could not be deleted again. Their Ids are on the job, in **Created Ids**. Delete them by hand, then clone again |
+| "Cleanup needed" on a job | The copy failed and some of its records could not be deleted again. Their Ids are on the job, in **Created Ids**, with the reason. Fix the reason, or delete the records by hand, then say "continue CLONE-0128": the job checks once more and closes. The [clean-up script](#4-remove-the-test-copy) deletes the records and closes the job in one go |
+| "was moved to another parent" or "no longer fits the filter of the plan" | A record changed while a background copy was running. What the copy had made was deleted again. Ask for a new plan |
+| "There is more than one clone template…" | Two templates for the same object have the same name. Rename or delete one on the **Clone Templates** tab |
 | "would be left out: … already copied through …" | A record can be reached through two lists and is copied once. Ask for the list under the path the message names |
 | The Deep Clone button opens Coworker without a plan | Check that the skill is in your My Skills (setup step 6) |
 | "You do not have access to some records…" | The copy would be incomplete. Ask someone with access to all of them to make it |

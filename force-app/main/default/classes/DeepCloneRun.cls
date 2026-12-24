@@ -7,8 +7,13 @@
  *   - a failed run saves nothing (savepoint) and the job becomes Failed;
  *   - a run that breaks a Salesforce limit saves nothing and the job stays Draft, so that it can
  *     still run in the background;
- *   - a large plan starts in the background (DeepCloneBackground);
- *   - a background job that has stopped is continued where it left off.
+ *   - a large plan starts in the background (DeepCloneBackground).
+ *
+ * Starting a plan and going on with an old job are two different things to agree to, so they are two
+ * operations. "start" runs a draft and never touches a job that was started before. "continue" goes on
+ * with a background job that has stopped, or tries the cleanup of a failed job again, and never starts
+ * a draft. A "yes" to a new plan can therefore not set an old job in motion, or the other way round.
+ *
  * Only the user who made the preview can run it. To look at a job without running it, there is
  * DeepCloneStatus.
  */
@@ -26,13 +31,16 @@ public with sharing class DeepCloneRun {
 
         @InvocableVariable(label='In Background' description='True to copy in the background, in parts, a plan that would normally run in one go. Large plans always do.')
         public Boolean inBackground;
+
+        @InvocableVariable(label='Operation' description='start (also when empty): run a draft job whose plan the user has just confirmed. continue: go on with a job that was started earlier and has stopped, or try again to delete what a failed job left behind. start never continues a job, and continue never starts a draft.')
+        public String operation;
     }
 
     public class Response {
         @InvocableVariable(label='Ok' description='True when the records exist: this run created them, or an earlier run of the same job did.')
         public Boolean ok;
 
-        @InvocableVariable(label='Status' description='Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), TooHeavy (broke a Salesforce limit, nothing copied, can still run in the background), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound.')
+        @InvocableVariable(label='Status' description='Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Stopped (not finished and nothing seems to work on it; it goes on only when the user asks to continue it), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), Draft (a plan that was never started: continue does not start it), TooHeavy (broke a Salesforce limit, nothing copied, can still run in the background), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound.')
         public String status;
 
         @InvocableVariable(label='New Record Id' description='Id of the new top record. Empty when children were copied into an existing record: that record is not new.')
@@ -42,7 +50,7 @@ public with sharing class DeepCloneRun {
         public String resultMessage;
     }
 
-    @InvocableMethod(label='Run Deep Clone' description='Runs a draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing; a background job that had stopped goes on where it left off.')
+    @InvocableMethod(label='Run Deep Clone' description='With operation start: runs a draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing. With operation continue: a background job that had stopped goes on where it left off, and a failed job that left records behind tries to delete them again.')
     public static List<Response> run(List<Request> requests) {
         List<Response> out = new List<Response>();
         for (Request q : requests) {
@@ -61,7 +69,7 @@ public with sharing class DeepCloneRun {
         List<Clone_Job__c> jobs;
         try {
             jobs = [
-            SELECT Id, Name, Status__c, Stopped__c, Plan__c, Result__c, Error__c, New_Root_Id__c, Record_Count__c, CreatedDate
+            SELECT Id, Name, Status__c, Stopped__c, Chain__c, Plan__c, Summary__c, Result__c, Error__c, New_Root_Id__c, Record_Count__c, CreatedDate
             FROM Clone_Job__c
             WHERE Name = :num AND CreatedById = :me
             WITH SYSTEM_MODE
@@ -80,15 +88,32 @@ public with sharing class DeepCloneRun {
         }
         Clone_Job__c job = jobs[0];
 
+        Boolean toContinue = 'continue'.equalsIgnoreCase(q.operation == null ? '' : q.operation.trim());
         if (job.Status__c != 'Draft') {
-            // Already started: nothing is copied a second time. A job that has stopped goes on where it left off.
-            Boolean resumed = DeepCloneBackground.resumeIfStopped(job);
+            // Already started: nothing is copied a second time. It goes on only when that is what was asked.
+            Boolean waits = job.Stopped__c || job.Status__c == 'CleanupNeeded';
+            Boolean resumed = toContinue && DeepCloneBackground.resume(job);
             DeepCloneStatus.State s = DeepCloneStatus.describe(job, job.Stopped__c && !resumed);
             resp.ok = job.Status__c == 'Done';
-            resp.status = s.status;
+            resp.status = resumed && job.Status__c == 'CleanupNeeded' ? 'Undoing' : s.status;
             resp.newRecordId = s.newRecordId;
-            resp.resultMessage = (resp.ok ? 'Clone job ' + job.Name + ' already ran earlier. Nothing was copied again.\n' : '') + s.message +
-                (resumed ? '\nIt had stopped. It has been started again and goes on where it left off.' : '');
+            if (resumed && job.Status__c == 'CleanupNeeded') {
+                resp.resultMessage = 'Clone job ' + job.Name + ': the cleanup has been started again. The records this failed job left behind are being deleted. ' +
+                    'It is NOT done yet. The user gets a notification, and can ask for this job number: Failed then means nothing is left, CleanupNeeded that some still could not be deleted.';
+            } else if (resumed) {
+                resp.resultMessage = s.message + '\nIt had stopped. It has been started again and goes on where it left off.';
+            } else if (toContinue) {
+                resp.resultMessage = 'Nothing was continued: clone job ' + job.Name + ' is not waiting to be continued.\n' + s.message;
+            } else {
+                resp.resultMessage = (resp.ok ? 'Clone job ' + job.Name + ' already ran earlier. Nothing was copied again.\n' : '') + s.message +
+                    (waits ? '\nThis call starts new plans only, so it changed nothing on this job.' : '');
+            }
+            return resp;
+        }
+        if (toContinue) {
+            DeepCloneStatus.State s = DeepCloneStatus.describe(job, false);
+            resp.status = s.status;
+            resp.resultMessage = 'Nothing was continued and nothing was copied: clone job ' + job.Name + ' was never started, so there is nothing to go on with.\n' + s.message;
             return resp;
         }
         Integer validMinutes = q.draftValidMinutes == null ? 0 : q.draftValidMinutes.intValue();
@@ -166,14 +191,23 @@ public with sharing class DeepCloneRun {
         return resp;
     }
 
-    /** "clone-7", "7", "CLONE-0007" -> "CLONE-0007" */
+    /**
+     * "clone-7", "7", "CLONE-0007", "job CLONE-0007." -> "CLONE-0007". Text with no number, or with more
+     * than one ("CLONE-0012 (3 copies)"), comes back as it is and names no job: digits that stand apart
+     * are never put together into another job's number.
+     */
     public static String normalise(String jobNumber) {
-        String digits = jobNumber == null ? '' : jobNumber.replaceAll('[^0-9]', '');
-        if (digits == '') { return jobNumber == null ? '' : jobNumber.trim(); }
-        return 'CLONE-' + digits.replaceFirst('^0+(?=.)', '').leftPad(4, '0');
+        String text = jobNumber == null ? '' : jobNumber.trim();
+        List<String> numbers = new List<String>();
+        Matcher m = Pattern.compile('\\d+').matcher(text);
+        while (m.find()) { numbers.add(m.group()); }
+        if (numbers.size() != 1) { return text; }
+        return 'CLONE-' + numbers[0].replaceFirst('^0+(?=.)', '').leftPad(4, '0');
     }
 
     private static final Integer MAX_ROOT_LINES = 20;
+    /** Room for the warnings of a result, so that the lines after them are never cut off. */
+    private static final Integer MAX_WARNING_TEXT = 30000;
 
     /**
      * No full URLs here: the agent platform masks them in replies. The Id and the path are
@@ -211,7 +245,18 @@ public with sharing class DeepCloneRun {
         }
         if (!res.warnings.isEmpty()) {
             out.add('Warnings:');
-            for (String w : res.warnings) { out.add('- ' + w); }
+            // The field holds 32,768 characters. A warning is not cut in the middle, and none is left out without a word.
+            Integer used = String.join(out, '\n').length();
+            Integer fitted = 0;
+            for (String w : res.warnings) {
+                if (used + w.length() + 3 > MAX_WARNING_TEXT) { break; }
+                out.add('- ' + w);
+                used += w.length() + 3;
+                fitted++;
+            }
+            if (fitted < res.warnings.size()) {
+                out.add('- There were ' + (res.warnings.size() - fitted) + ' more warnings than fit in this text. Check the copies before using them.');
+            }
         }
         out.add('Lookups to records outside the copied tree point at the same records as the source. The copies were saved as new records, so save-time automation ran on them.');
         out.add('The Id of every record this job made is on the clone job, in Created Ids.');

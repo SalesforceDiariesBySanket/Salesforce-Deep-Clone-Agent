@@ -11,10 +11,12 @@ The details behind the [README](../README.md). For the design itself, see the [a
 | Preview first | A preview saves a numbered draft job and copies nothing. |
 | Run by job number only | The plan can't change between your yes and the run. |
 | A question never copies | Asking how far a job is only reads it. A copy starts only on a clear yes, and a stopped copy goes on only when you ask for that. |
+| One yes, one job | A yes runs the plan you were just shown and nothing else. A job that stopped goes on only when you ask for it by its number. The agent has one tool to start a plan and another to continue a job, and the code refuses the wrong one. |
 | No preview and run in one go | A job can't run in the same agent turn as its preview, or within 15 seconds of it. |
 | Runs once | Running a finished job again copies nothing. |
 | Checks for changes | If a record to copy was added, removed or edited after the preview, the job expires. |
-| Parents as planned | A record is copied only under the copy of the parent it had in the plan. If it was moved in the meantime, the clone stops. |
+| Parents as planned | A record is copied only under the copy of the parent it had in the plan. A background clone reads each record's parent again before it copies it. If the record was moved, also to another parent of the same plan, the clone stops and deletes what it made. |
+| Filters hold | A record is copied only if it still matches the filter of the plan at the moment it is copied. |
 | Warnings in the preview | Won deals, active duplicate rules, shared files, records you have no access to, and anything the plan could not check. |
 | All or nothing | Up to 500 records, any save error rolls back the whole clone. A larger clone deletes the records it made if it can't finish, and says so if one of them is left. |
 | Your access only | You can copy only what you can read and create. |
@@ -34,6 +36,8 @@ The details behind the [README](../README.md). For the design itself, see the [a
 
 **Links between copies:** a field that points at another copied record points at its copy. There is one exception: a field that must be filled when a record is created and can't be changed later. Such records are copied after the records they point at. Where that isn't possible, the preview warns that the copies keep pointing at the original.
 
+In a background clone, a link is set together with the record when its target has been copied by then. A link whose target is copied later waits and is set at the end, from the source record as it is then. A clone never finishes with such a link left empty: if it can't be set, the clone is undone.
+
 **Files are shared:** a copy shows the same files as the original. Changing a file changes it in both places.
 
 **Not copied:** formula, auto-number and system fields. Unique and external ID fields and the Data.com ID are left empty. Contracts and orders start as Draft, because Salesforce doesn't allow creating activated ones. If you copy an account's orders without its contracts, the copied orders have no contract.
@@ -47,13 +51,13 @@ A template is a **Clone Template** record. It keeps five things from a plan: the
 - **What it doesn't keep:** the record, the number of copies, a target record, the limits and the admin rules. A plan made from a template can never copy more than the same request typed by hand.
 - **One object:** a template saved from an account plan is for accounts.
 - **Saving:** only from a plan you previewed, and only when you ask. A plan that copies only the defaults has nothing to save.
-- **Names:** you can't use a name that someone else uses for the same object. If you already have a template of that name, the agent asks before it replaces it.
+- **Names:** you can't use a name that someone else uses for the same object. If you already have a template of that name, the agent asks before it replaces it. The agent keeps names apart, not the database: if two templates end up with one name, for example after a rename on the tab, the agent uses your own one, or refuses and names the owners.
 - **Using:** name the template in your request. What you ask for on top wins:
   - a list you leave out stays out, even if the template copies it;
   - a list you ask for is copied, even if the template leaves it out;
-  - a value you set replaces the template's value for that field.
+  - a value you set replaces the template's value for that field, however each one is written: `Name`, `Account.Name` and the path of a list can all mean the same field.
 - **The plan says so:** a plan made from a template names it. A plan made without one names the templates that exist for that object.
-- **Who can use it:** everyone with the `Deep_Clone_User` permission set sees and uses every template. Only its owner, or an admin, can rename or delete it, on the **Clone Templates** tab.
+- **Who can use it:** everyone with the `Deep_Clone_User` permission set sees and uses every template, with the field values and filters in it. The agent says so when it saves one, and asks first when a value looks as if it belongs to one person or one record. Only its owner, or an admin, can rename or delete it, on the **Clone Templates** tab.
 - **Later changes:** a plan keeps what the template said when the plan was made. Changing or deleting the template afterwards doesn't change that plan.
 
 ## The button
@@ -94,7 +98,8 @@ Each **Clone Rule** record (Setup > Custom Metadata Types > Clone Rule > Manage 
 
 - **They work at once.** You don't publish the agent again. If a rule changes between a preview and its run, the run is refused and the user needs a new preview. If a rule changes while a large clone is running in the background, that clone stops and deletes what it made.
 - **They hold for everyone,** also for users who can't see the rules.
-- **They are custom metadata,** so you can deploy them from a sandbox to production like code. The deploy command in the setup includes the three examples and sets them back to inactive. Leave out the `customMetadata` folder when you deploy again after changing them, or use your own names.
+- **They are custom metadata,** so you can deploy them from a sandbox to production like code.
+- **The setup deploys no rule.** Installing a newer version leaves your rules as they are. The three examples are in the `examples` folder and are deployed only when you run [that command](../README.md#choose-what-is-never-copied). Run it once: it switches them off again each time.
 - **Objects:** child records of these objects are left out, together with everything below them.
 - **Fields:** the source value is never copied, but a user can still give the field a new value.
 - **Required fields:** if you block one, users must give it a value in every clone.
@@ -112,8 +117,9 @@ A clone with more than 500 records runs in the background. So does a smaller one
 - **Locked records:** a part that needs a record someone else is saving waits a minute and tries again.
 - **Giving up:** after five parts in a row that save nothing, the clone is undone.
 - **Progress:** every part is saved together with its place in the job, so nothing is copied twice or forgotten.
-- **Links between records** are completed at the end, when all copies exist.
-- **Edits while it runs:** a record edited before its turn is copied with the newer values, and the result says so. If a record is deleted or moved to another parent before its turn, the clone is undone.
+- **Links between records** are set with the record when the record they point at has been copied by then. The others are set at the end, when all copies exist.
+- **Edits while it runs:** a record edited before its turn is copied with the newer values, and the result says so. If a record is deleted, moved to another parent, or no longer matches the filter of the plan before its turn, the clone is undone.
+- **Warnings:** a background job keeps up to 20 warnings and says so when there were more.
 
 A clone job has one of these statuses:
 
@@ -124,13 +130,14 @@ A clone job has one of these statuses:
 | `Undoing` | It failed, and the records it made are being deleted again. |
 | `Done` | All records exist. |
 | `Failed` | It failed and nothing is left. |
-| `CleanupNeeded` | It failed and some of its records could not be deleted. Their Ids are on the job, in **Created Ids**, with the reason. Someone has to delete them by hand. |
+| `CleanupNeeded` | It failed and some of its records could not be deleted. Their Ids are on the job, in **Created Ids**, with the reason. Say "continue" with the job number to try again. Records that someone deleted by hand count as gone, and when nothing is left the job closes as `Failed`. |
 
-**Stopped:** a job that is `Running` or `Undoing` also has a **Stopped** checkbox. It is ticked when nothing is working on the job: at once when Salesforce refuses to start the next part, otherwise after 10 minutes without progress, for example because an admin aborted it in Setup.
+**Stopped:** a job that is `Running` or `Undoing` also has a **Stopped** checkbox. It is ticked when nothing is working on the job: at once when Salesforce refuses to start the next part, otherwise after 10 minutes without progress, for example because an admin aborted it in Setup. After 10 quiet minutes the agent says the job has most likely stopped, because Salesforce can also be slow. Continuing is safe in both cases.
 
 - Asking how far a stopped job is tells you that it has stopped. It doesn't start it.
 - Saying "continue CLONE-0128" starts it again where it stopped. Nothing is copied twice, even if the old part turns up late.
-- A new plan for any record also mentions your stopped jobs.
+- Saying yes to a new plan doesn't continue it.
+- A new plan for any record also mentions your stopped jobs, as a note and not as a question.
 - The **Needs attention** view on the **Clone Jobs** tab lists every job that is stopped or needs cleanup. Nothing restarts a stopped job by itself.
 
 The undo deletes only records the job itself created, newest first, also when you aren't allowed to delete such records yourself. Deleted records go to the Recycle Bin.
@@ -146,6 +153,10 @@ The undo deletes only records the job itself created, newest first, also when yo
 - **A stopped background clone waits for its user.** There is no scheduled job that restarts it. An admin can watch the **Needs attention** view.
 - **The Apex tests need** the Contract and Order objects and can fail in an org with its own required fields or validation rules on accounts, contacts, opportunities, cases, contracts or orders. If that happens, add the missing values in `DeepCloneTestData`.
 - **The 15-second rule is a time check, not proof of a yes.** The yes itself is read by the AI. If a calling agent waits longer and wrongly says you confirmed, only its instructions stop it.
+- **Which job a yes belongs to is read by the AI too.** The code makes sure that one call can't both start a plan and continue an older job. When it isn't clear which job you mean, the agent is told to ask.
+- **A link that waits is read again at the end.** In a background clone, a lookup to a record that is copied in a later part is set when all copies exist, from the source as it is then. If someone changed that lookup in between, the copy gets the newer value.
+- **Template names are kept apart by the agent, not by the database.** See [templates](#templates).
+- **A large job is walked through in every part.** Each part goes over the job's list of records to find its place. That takes a moment at 5,000 records, and it is one reason why 5,000 is the upper limit.
 - **No undo.** Use the [clean-up script](../README.md#4-remove-the-test-copy).
 - **In the chat, it doesn't know which record page you're on.** Give the name, Id or link, or use the Deep Clone button.
 - **The button depends on an address that Salesforce hasn't documented.** See [the button](#the-button).
@@ -162,9 +173,13 @@ The undo deletes only records the job itself created, newest first, also when yo
 | "was previewed only seconds ago" | Read the plan, then confirm again. |
 | "Saving … failed" | A required field, validation rule or trigger blocked it, and nothing was copied. The agent suggests one change to the plan. |
 | "Too many SOQL queries" or "CPU time limit" | The automation in your org does too much work for this many records at once. Nothing was copied. Let the agent run the same job in the background. |
-| "was moved to another parent, or lost its parent, after the plan was made" | Someone moved a record while the clone ran. Nothing is left of the clone. Ask for a new preview. |
+| "was moved to another parent, or lost its parent, after the plan was made" or "was moved to another parent while the clone was running" | Someone moved a record while the clone ran. Nothing is left of the clone. Ask for a new preview. |
+| "no longer fits the filter of the plan" | A record stopped matching your filter while the clone ran, for example an open deal that was won. Nothing is left of the clone. Ask for a new preview. |
+| "The links of the copy could not be set" or "points at a record of this clone that has no copy" | A link between two copies could not be completed, so the clone was undone. Ask for a new preview. |
+| "Nothing was continued: clone job … is not waiting to be continued" | The job is finished or still running. Ask how far it is. |
+| "There is more than one clone template …" | Two templates for that object have the same name. Rename or delete one on the **Clone Templates** tab. |
 | A job stays `Running` | Ask the agent how far the job is. If it has stopped, the agent says so. Say "continue" and it goes on where it stopped. |
-| A job says **Cleanup needed** | Open the job on the Clone Jobs tab. **Error** says why the records could not be deleted, and **Created Ids** lists them. Delete them by hand, or with the clean-up script, then clone again. |
+| A job says **Cleanup needed** | Open the job on the Clone Jobs tab. **Error** says why the records could not be deleted, and **Created Ids** lists them. Fix the reason, or delete the records by hand, then say "continue" with the job number: the job checks once more and closes as `Failed`, and you can clone again. The clean-up script deletes the records and closes the job in one go, when the user who made the job runs it. |
 | "would be left out: … already copied through …" | The records are reached through two lists and copied once. Ask for the list under the path the message names. |
 | "This plan covers too many related lists and records to work out in one go" | Leave some lists out, or copy the record first and its largest lists into the copy in a second step. |
 | "There is no clone template …" | The message lists the templates for that object. Use one of those names, or save a new template from a plan. |
@@ -229,7 +244,20 @@ Added in version 12, also on 24 December 2026, after a review of version 11 that
 - A trigger that made a part of 200 contacts break the query limit. That part failed, the contacts went on in parts of 50, and the cases and links after them ran in full parts again.
 - A trigger that blocked one contact, and a second one that stopped the copied account from being deleted. The job ended as Cleanup needed and listed that one account. The agent said that a record was left and refused to run the job again.
 
-**Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). In version 12, waiting for a locked record was tested by the Apex tests only, and the largest clone on real data had 1,353 records (version 11: 4,402). The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
+Added in version 13, also on 24 December 2026, after a second review, which listed seven weaknesses in version 12:
+
+- 117 Apex tests, 93% coverage. The deploy command of the setup was run again from this repository, with all tests: 53 parts deployed, 117 tests passed.
+- A fault the tests found in the first draft of the new parent check. Salesforce writes an Id that is read back from a saved job with 15 characters instead of 18, so every background clone would have stopped with a false alarm as soon as it reached the child records. It was fixed before any live run.
+- A contact moved from one child account of the plan to the other while a background clone was stopped. When the clone went on, it stopped with the reason and deleted what it had made.
+- An open deal that was won while a clone of "only the open deals" was stopped. The clone stopped, named the filter, and deleted what it had made.
+- A new plan while an older job had stopped. The plan mentioned the old job as a note. "Yes" ran only the new plan. The old job went on when it was asked for by its number, and finished. This worked with the agent and through Coworker.
+- A template with an email address in it. The agent named the address, said that others would see it, and saved the template only after a yes.
+- 1,501 records in the background: 1,200 contacts that each report to the next one, and 300 cases that point at contacts. It took 75 seconds and 18 parts. Every manager and every contact was inside the copy.
+- An example rule switched on by hand, followed by the deploy command of the setup. The rule stayed on.
+- The script that installs the Coworker skill, against ten scripted answers from Salesforce, including refusals and server errors. It stops with an error and no longer reports success.
+- The time one part spends finding its place in a job of 5,000 records: about 0.15 seconds.
+
+**Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). In version 13, three things were tested by the Apex tests only: trying the clean-up of a failed job again, a link that waits while its source changes, and waiting for a locked record. The largest clone on real data in version 13 had 1,501 records (version 11: 4,402), and a clone of exactly 5,000 records was not run. The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
 
 ## What's in this repository
 
@@ -240,7 +268,7 @@ Added in version 12, also on 24 December 2026, after a review of version 11 that
 | `force-app/main/default/objects/Clone_Job__c` | The saved plan and log of each clone, with the list views **All** and **Needs attention** |
 | `force-app/main/default/objects/Clone_Template__c` | The saved templates |
 | `force-app/main/default/objects/Clone_Rule__mdt` | The type for the admin rules |
-| `force-app/main/default/customMetadata` | Three example rules, switched off |
+| `examples/` | Three example rules, switched off. Not part of the setup: deploy them once if you want them |
 | `force-app/main/default/tabs` | The tabs **Clone Jobs** and **Clone Templates** |
 | `force-app/main/default/lwc/deepCloneButton` and `quickActions` | The Deep Clone button for accounts, opportunities and cases |
 | `force-app/main/default/layouts` | The page layouts of the three objects above |

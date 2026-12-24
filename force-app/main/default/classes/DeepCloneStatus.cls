@@ -15,7 +15,7 @@ public with sharing class DeepCloneStatus {
     }
 
     public class Response {
-        @InvocableVariable(label='Status' description='Draft (previewed, NOT run, nothing copied), Running (being copied in the background, not complete yet), Undoing (it failed and what it made is being deleted again), Stopped (not finished and nothing works on it; it can be continued), Done, Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), NotFound, or List.')
+        @InvocableVariable(label='Status' description='Draft (previewed, NOT run, nothing copied), Running (being copied in the background, not complete yet), Undoing (it failed and what it made is being deleted again), Stopped (not finished and nothing seems to work on it; it can be continued), Done, Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist; continuing it tries to delete them again), NotFound, or List.')
         public String status;
 
         @InvocableVariable(label='New Record Id' description='Id of the new top record of a job that is Done. Empty when children were copied into an existing record.')
@@ -45,7 +45,7 @@ public with sharing class DeepCloneStatus {
         String num = DeepCloneRun.normalise(jobNumber);
         Id me = UserInfo.getUserId();
         List<Clone_Job__c> jobs = [
-            SELECT Id, Name, Status__c, Stopped__c, Summary__c, Result__c, Error__c, New_Root_Id__c, CreatedDate
+            SELECT Id, Name, Status__c, Stopped__c, Chain__c, Summary__c, Result__c, Error__c, New_Root_Id__c, CreatedDate
             FROM Clone_Job__c
             WHERE Name = :num AND CreatedById = :me
             WITH SYSTEM_MODE
@@ -79,13 +79,17 @@ public with sharing class DeepCloneStatus {
         } else if (job.Status__c == 'Running' || job.Status__c == 'Undoing') {
             s.message = job.Result__c;
             if (stopped) {
-                s.message += '\nIt has STOPPED before it was finished, and nothing is working on it now. ' +
+                // No chain: it was stopped for certain. A chain that is silent for ten minutes can also just be waiting.
+                s.message += '\n' + (job.Chain__c == null
+                        ? 'It has STOPPED before it was finished, and nothing is working on it now. '
+                        : 'Nothing has happened on it for more than ten minutes. It has most likely STOPPED before it was finished; it can also be that Salesforce is slow to start its next part. ') +
                     (job.Status__c == 'Running' ? 'The records made so far exist, but the copy is not complete. ' : 'Some of the records it had made still exist. ') +
-                    'It goes on where it left off when the user asks to continue clone job ' + job.Name + '.';
+                    'It goes on where it left off when the user asks to continue clone job ' + job.Name + '. Continuing is safe either way: no record is copied twice.';
             }
         } else if (job.Status__c == 'CleanupNeeded') {
             s.message = name + ' failed, and records it had made still exist. ' + job.Error__c +
-                '\nSomeone has to look at those records and delete them. Until then this should not be cloned again.';
+                '\nSomeone has to look at those records: why they could not be deleted, and whether they can go. To try deleting them again, the user can ask to continue clone job ' +
+                job.Name + '. Records that were deleted by hand in the meantime count as gone. Until this job is Failed, which means nothing is left, this should not be cloned again.';
         } else {
             s.message = name + ' failed and left nothing behind: ' + job.Error__c +
                 '\nA failed job cannot be run again. Change the plan and preview again.';

@@ -176,15 +176,20 @@ def main():
 
     if a.add or outcome == "changed":
         st, r = rest(a.org, "GET", f"einstein/ai-skills/{dev}")  # answers only for skills in My Skills
-        if st == 404 and a.add:
-            st, r = rest(a.org, "PUT", f"einstein/ai-skills/{dev}/my-library", {"action": "AddToLibrary"})
-            check(st == 200, "adding to My Skills", st, r)
-            print(f"added to My Skills: {dev}")
-        elif st == 200 and html.unescape((r.get("frontMatter") or {}).get("description") or desc) != desc:
+        if st == 404:
+            if a.add:
+                st, r = rest(a.org, "PUT", f"einstein/ai-skills/{dev}/my-library", {"action": "AddToLibrary"})
+                check(st == 200, "adding to My Skills", st, r)
+                print(f"added to My Skills: {dev}")
+            return
+        # Anything else than "there" or "not there" is an error: no silent success on a 403 or a 500.
+        check(st == 200 and isinstance(r, dict), "reading My Skills", st, r)
+        if html.unescape((r.get("frontMatter") or {}).get("description") or desc) != desc:
             # The name and description shown in the skill list are kept apart from the version text.
             st, r = rest(a.org, "PUT", f"einstein/ai-skills/{dev}", {"label": label, "description": desc})
             check(st == 200, "updating the description", st, r)
-        elif st == 200 and a.add:
+            print(f"description updated in My Skills: {dev}")
+        if a.add:
             print(f"already in My Skills: {dev}")
 
 

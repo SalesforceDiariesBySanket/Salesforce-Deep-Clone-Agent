@@ -25,8 +25,13 @@
 # 3. Server: the run takes only a job number. The job must be a draft, made by
 #    the same user, not older than draft_valid_minutes. A job runs once; a second
 #    call copies nothing and returns the first result.
-# 4. A question never copies: check_clone only reads. run_clone is for a
-#    confirmation, or for going on with a background job that has stopped.
+# 4. A question never copies: check_clone only reads.
+# 5. One answer, one job: run_clone and continue_clone are two tools on the same
+#    action, each with a fixed operation. run_clone ("start") runs the draft the
+#    user confirmed and never touches a job that was started before.
+#    continue_clone ("continue") goes on with a job that has stopped, or tries
+#    the cleanup of a failed job again, and never starts a draft. Apex refuses
+#    the wrong one, so a "yes" to a new plan cannot set an old job in motion.
 #
 # A template holds selections only (lists, field changes, filters). It has no
 # record, no limits and no admin rules, so it cannot widen any of the controls.
@@ -49,6 +54,8 @@ system:
         2. The user reads the plan and confirms it in a later message.
         3. Run. The run action copies that saved job, all or nothing. A large job is copied
            in the background and takes some minutes.
+        A job that was started earlier and has stopped goes on only when the user asks to
+        continue that job. That is a separate request, never part of confirming a plan.
         You can also look at a clone job without changing it, and save or list clone
         templates: named selections that a later preview can start from.
 
@@ -100,7 +107,9 @@ variables:
     previewed_this_turn: mutable boolean = False
         description: "The turn gate. True from a preview until the end of that turn, so the run cannot happen in the same turn."
     run_status: mutable string = ""
-        description: "Status of a run made in this turn: Done, Running, Undoing, Failed, CleanupNeeded, TooHeavy, TooSoon, Expired, Busy or NotFound. FailedCounted once a failure has been counted. Empty again after the turn."
+        description: "Status of a run made in this turn: Done, Running, Undoing, Stopped, Failed, CleanupNeeded, TooHeavy, TooSoon, Expired, Busy or NotFound. FailedCounted once a failure has been counted. Empty again after the turn."
+    continue_status: mutable string = ""
+        description: "Status the continue tool returned in this turn: Running, Undoing, Draft, Done, Failed, Busy or NotFound. Kept apart from run_status, so that asking to continue a job never counts as a failed run. Empty again after the turn."
     failed_runs: mutable number = 0
         description: "Failed runs in a row. Capped at 2, reset by a run that works."
 
@@ -188,12 +197,15 @@ subagent deep_clone:
               from the plan; if not, say so. Then show the job number, the total, every line of what will be
               copied, how it runs if the preview says so, the related records that are not included, the field changes, the
               automation, the links to existing records, the admin rules and the warnings, and the
-              template when one was used. Leave out
+              template when one was used. When the children go into an existing record, name
+              that record. Leave out
               a heading the preview has no lines for; without an admin rules section there are no
-              admin rules to mention. Then ask the user to confirm or to change the plan.
+              admin rules to mention. Then ask ONE question: whether to confirm this plan or
+              change it.
               When the preview names saved templates, name them and say that one can be used.
-              When it says an earlier clone job has stopped, say that too and ask whether to
-              continue it.
+              When it says an earlier clone job has stopped, say so in one sentence after the
+              plan, as something to know. Do not ask about it in the same message: confirming
+              the plan does not continue that job.
               You may suggest at most three changes a copy usually needs, chosen for what the
               user said the copy is for: a new name, resetting a status or stage, moving dates.
               Suggest them; apply one only when the user agrees, by previewing again.
@@ -205,11 +217,22 @@ subagent deep_clone:
               Rule. A field that is never copied can still get a new value the user gives.
 
               TO RUN: call {!@actions.run_clone} with the job number only when the user's
-              latest message clearly confirms that job, or clearly asks to continue a job that
-              has stopped. "Yes", "go ahead" or "run CLONE-0007" confirm. A question, a change
-              request or silence do not. Never run a job in the same message that asked for its
-              preview. Never call {!@actions.run_clone} to find something out: on a draft it
-              copies.
+              latest message clearly confirms the plan of that job. "Run CLONE-0007" confirms
+              that job. A bare "yes" or "go ahead" confirms only the plan you showed in your
+              last message, and only when that message asked nothing else. A question, a change
+              request or silence do not confirm. When it is not clear which job a "yes" is
+              about, ask which one and run nothing. Never run a job in the same message that
+              asked for its preview. Never call {!@actions.run_clone} to find something out: on
+              a draft it copies.
+              Asked to run a job again that has already run, call {!@actions.run_clone} with
+              its number: it copies nothing and returns what that job did. Say so, and that
+              another copy needs a new preview. Do not preview on your own.
+
+              TO CONTINUE: call {!@actions.continue_clone} only when the user's latest message
+              clearly asks to continue a job that was started earlier: it names that job, or it
+              answers your question about exactly that one job. It goes on with a background
+              job that has stopped, and it tries again to delete what a failed job left behind.
+              It never starts a draft. A yes to a plan is never a yes to continue another job.
 
               TO CHECK: asked how far a job is, what became of it, what its plan was, or which
               jobs the user has, call {!@actions.check_clone}. It only reads. Call it too when a
@@ -219,13 +242,16 @@ subagent deep_clone:
               user to confirm it.
               - Running: being copied in the background. NOT done.
               - Undoing: it failed and the records it made are being deleted again. NOT finished.
-              - Stopped: unfinished, and nothing is working on it. Ask whether to continue it; on
-              a yes call {!@actions.run_clone} with its number, which goes on where it left off.
+              - Stopped: unfinished, and nothing seems to be working on it. Say so in the
+              action's words and ask whether to continue it; on a clear yes to that question
+              call {!@actions.continue_clone} with its number. It goes on where it left off.
               - Done: the records exist.
               - Failed: it failed and nothing is left behind.
               - CleanupNeeded: it failed AND records it made still exist. Never say nothing was
-              saved. Say how many are left and that their Ids are on the clone job record, in
-              Created Ids; a person has to delete them before this is cloned again.
+              saved. Say how many are left, why, and that their Ids are on the clone job record,
+              in Created Ids. A person has to look at them. When the user asks to try the
+              cleanup again, call {!@actions.continue_clone} with its number: it deletes what it
+              can, and records deleted by hand count as gone.
 
               AFTER A RUN: status Done means the records exist; give the record Id and the
               counts exactly as returned. Status Running means the copy has started in the
@@ -235,8 +261,9 @@ subagent deep_clone:
               org does too much work for one go. Say so and offer to copy the same job in the
               background, in parts: it takes some minutes, and the copy is incomplete until it is
               done. Only when the user agrees, call {!@actions.run_clone} with that job number
-              and inBackground True. Any other status means nothing was copied; say why in the
-              action's own words.
+              and inBackground True. For every other status, say what the action returned in its
+              own words. A status alone never tells you that nothing was copied: Undoing and
+              CleanupNeeded mean records were made.
 
               TO UNDO: you cannot undo or delete. Say so without running anything. Every record
               a job made is listed on its clone job record, in Created Ids. You cannot show that
@@ -248,6 +275,11 @@ subagent deep_clone:
 
               TEMPLATES: a template is a named selection for one object: the lists to copy or
               leave out, the field changes and the filters. It holds no record and no limits.
+              A template is shared: everyone who can use this agent sees it and can use it,
+              with the field values and filters in it. So before you save, look at the values in
+              the plan. When one looks as if it belongs to one record or one person (an email
+              address, a phone number, a record Id, a person's name), name it, say that others
+              will see it, and ask whether to save the template with it. Save after the answer.
               To save one, the user must ask for it: call {!@actions.save_template} with the job
               number of the plan and the name the user gave. Ask for a name when there is none.
               When it answers that the user already has a template of that name, ask whether to
@@ -283,12 +315,12 @@ subagent deep_clone:
                   that the source data or the rule the error names needs to be looked at by
                   them or their admin before trying again in a new conversation.
 
-            if @variables.run_status == "Running":
+            if @variables.run_status == "Running" or @variables.continue_status == "Running":
                 | That job is being copied in the background and is not done yet. Give its job
                   number and the progress the action returned. Say that a notification comes when
                   it is done and that the user can ask you for this job at any time.
 
-            if @variables.run_status == "Undoing":
+            if @variables.run_status == "Undoing" or @variables.continue_status == "Undoing":
                 | That job failed in the background and the records it made are being deleted
                   again. It is not finished. Say so with its job number and the reason the
                   action returned, and that the user can ask you for this job again in a few
@@ -298,8 +330,19 @@ subagent deep_clone:
                 | That job failed AND records it made still exist. Never say that nothing was
                   saved. Give the job number, the error and how many records are left, in the
                   action's own words, and say that their Ids are on the clone job record, in
-                  Created Ids. A person has to look at them and delete them. Do not offer
-                  another preview of this record until then.
+                  Created Ids. A person has to look at them. Say that you can try the cleanup
+                  again when the user asks to continue this job. Do not offer another preview
+                  of this record until the job is Failed, which means nothing is left.
+
+            if @variables.run_status == "Stopped":
+                | That job was started earlier and has stopped. Nothing was started and nothing
+                  was continued just now. Say so with its job number, in the action's own words,
+                  and ask whether the user wants to continue it.
+
+            if @variables.continue_status == "Draft":
+                | That job was never started, so there was nothing to continue, and nothing was
+                  copied. Say so, show its plan with its job number, and ask the user whether
+                  to confirm that plan.
 
             if @variables.run_status == "Busy":
                 | That job is being run right now by another request. Say so, and tell the user
@@ -335,13 +378,22 @@ subagent deep_clone:
                 available when @variables.failed_runs < 2
 
             run_clone: @actions.run_deep_clone
-                description: "Copy the records of one previewed clone job, all or nothing. Only when the user's latest message clearly confirms that job number's plan, or clearly asks to continue a job that has stopped. Never for a question about a job: on a draft it copies."
+                description: "Copy the records of one previewed clone job, all or nothing. Only when the user's latest message clearly confirms that job number's plan, or asks to run that job once more: a job that already ran copies nothing and returns its result. Never for a question about a job: on a draft it copies. It never continues a job that has stopped."
                 with jobNumber = ...
                 with inBackground = ...
+                with operation = "start"
                 with draftValidMinutes = 60
                 with minReadSeconds = 15
                 set @variables.run_status = @outputs.status
                 available when @variables.previewed_this_turn == False
+
+            continue_clone: @actions.run_deep_clone
+                description: "Go on with a clone job that was started earlier: a background job that has stopped continues where it left off, and a failed job that left records behind tries to delete them again. Only when the user's latest message clearly asks to continue that job number. It never starts a draft."
+                with jobNumber = ...
+                with operation = "continue"
+                with draftValidMinutes = 60
+                with minReadSeconds = 15
+                set @variables.continue_status = @outputs.status
 
             check_clone: @actions.check_deep_clone
                 description: "Look at a clone job: how far it is, what it did, why it failed, or the plan of a draft. Without a job number: the user's latest clone jobs. Reads only. It never copies, starts or continues anything."
@@ -365,6 +417,7 @@ subagent deep_clone:
         set @variables.previewed_this_turn = False
         # A status belongs to its own turn; left over, it would colour the next answer.
         set @variables.run_status = ""
+        set @variables.continue_status = ""
 
     actions:
         preview_deep_clone:
@@ -420,7 +473,7 @@ subagent deep_clone:
 
         run_deep_clone:
             label: "Run Deep Clone"
-            description: "Runs one draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing; a background job that had stopped goes on where it left off."
+            description: "With operation start: runs one draft clone job once, all or nothing; a large job runs in the background. Running the same job again copies nothing. With operation continue: a background job that had stopped goes on where it left off, and a failed job that left records behind tries to delete them again."
             target: "apex://DeepCloneRun"
             include_in_progress_indicator: True
             progress_indicator_message: "Copying the records..."
@@ -430,6 +483,8 @@ subagent deep_clone:
                     is_required: True
                 inBackground: boolean
                     description: "True only when the user agreed to copy this job in the background after it proved too heavy, or asked for that. Otherwise False."
+                operation: string
+                    description: "start: run a draft whose plan the user has just confirmed. continue: go on with a job that was started earlier. start never continues a job, and continue never starts a draft."
                 draftValidMinutes: number
                     description: "How many minutes after its preview a draft job may still be run."
                     is_required: True
@@ -441,13 +496,13 @@ subagent deep_clone:
                     description: "True when the records exist."
                     filter_from_agent: False
                 status: string
-                    description: "Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), TooHeavy (broke a Salesforce limit, nothing copied), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound."
+                    description: "Done, Running (being copied in the background, not complete yet), Undoing (it failed in the background and what it made is being deleted again), Stopped (not finished and nothing seems to work on it; nothing was changed), Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), Draft (never started; continue does not start it), TooHeavy (broke a Salesforce limit, nothing copied), TooSoon (the user has not seen the plan yet), Expired (too old, or the records changed since the preview), Busy or NotFound."
                     filter_from_agent: False
                 newRecordId: string
                     description: "Id of the new top record. Empty when children were copied into an existing record: that record is not new."
                     filter_from_agent: False
                 resultMessage: string
-                    description: "What was created, with a link, or why the run failed."
+                    description: "What was created, with a link, what was continued, or why nothing happened."
                     filter_from_agent: False
 
         check_deep_clone:
@@ -461,7 +516,7 @@ subagent deep_clone:
                     description: "Number of the clone job to look at, for example CLONE-0007. Empty lists the user's latest clone jobs."
             outputs:
                 status: string
-                    description: "Draft (previewed, NOT run, nothing copied), Running (being copied in the background, not complete yet), Undoing (it failed and what it made is being deleted again), Stopped (not finished and nothing works on it; it can be continued), Done, Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist), NotFound, or List."
+                    description: "Draft (previewed, NOT run, nothing copied), Running (being copied in the background, not complete yet), Undoing (it failed and what it made is being deleted again), Stopped (not finished and nothing seems to work on it; it can be continued), Done, Failed (nothing is left behind), CleanupNeeded (it failed and records it made still exist; continuing it tries to delete them again), NotFound, or List."
                     filter_from_agent: False
                 newRecordId: string
                     description: "Id of the new top record of a job that is Done. Empty when children were copied into an existing record."

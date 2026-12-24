@@ -65,6 +65,16 @@ public class DeepCloneTestData {
         return DeepCloneRun.run(new List<DeepCloneRun.Request>{ q })[0];
     }
 
+    /** Asks to go on with a job that was started before. */
+    public static DeepCloneRun.Response continueJob(String jobNumber) {
+        DeepCloneRun.Request q = new DeepCloneRun.Request();
+        q.jobNumber = jobNumber;
+        q.draftValidMinutes = 60;
+        q.minReadSeconds = 0;
+        q.operation = 'continue';
+        return DeepCloneRun.run(new List<DeepCloneRun.Request>{ q })[0];
+    }
+
     /** Previews and runs a plan that is expected to work, and returns the Id of the new record, if there is one. */
     public static Id cloneIt(DeepClonePreview.Request q) {
         DeepClonePreview.Response p = preview(q);

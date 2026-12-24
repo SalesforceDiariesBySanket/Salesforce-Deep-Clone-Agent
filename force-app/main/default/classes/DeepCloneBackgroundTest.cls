@@ -110,6 +110,58 @@ private class DeepCloneBackgroundTest {
     }
 
     @isTest
+    static void shouldLinkAtOnce_WhenBothRecordsAreInOnePart() {
+        Account elsewhere = new Account(Name = 'Other employer');
+        DeepCloneTestData.save(new List<SObject>{ elsewhere });
+        Contact outside = new Contact(LastName = 'Other manager', AccountId = elsewhere.Id);
+        DeepCloneTestData.save(new List<SObject>{ outside });
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.excludeChildren = 'all';
+        start(q);
+        worker(200, null).doPart();
+        Assert.areEqual(3, made(), 'Both contacts were made in one part.');
+        Contact copy = [SELECT ReportsTo.LastName, ReportsTo.AccountId, AccountId FROM Contact WHERE LastName = 'Worker' AND Account.Name = 'Clone Copy'];
+        Assert.areEqual('Boss', copy.ReportsTo.LastName, 'The link is set in the same part, from the same read as the other fields.');
+        Assert.areEqual(copy.AccountId, copy.ReportsTo.AccountId, 'And it points at the copy.');
+
+        // The source gets another manager before the job ends. The copy keeps what its source had when it was copied.
+        update new Contact(Id = [SELECT Id FROM Contact WHERE LastName = 'Worker' AND Account.Name = 'Clone Source'].Id, ReportsToId = outside.Id);
+        Clone_Job__c done = runToTheEnd(200);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        copy = [SELECT ReportsTo.LastName FROM Contact WHERE LastName = 'Worker' AND AccountId = :done.New_Root_Id__c];
+        Assert.areEqual('Boss', copy.ReportsTo.LastName, 'A link that is set is not looked at again.');
+    }
+
+    @isTest
+    static void shouldNotLoseALink_WhenTheSourceChangesWhileItWaits() {
+        Account elsewhere = new Account(Name = 'Other employer');
+        DeepCloneTestData.save(new List<SObject>{ elsewhere });
+        Contact outside = new Contact(LastName = 'Other manager', AccountId = elsewhere.Id);
+        DeepCloneTestData.save(new List<SObject>{ outside });
+        // The first contact reports to the second one, which is copied in a later part.
+        Id first = [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id;
+        Id second = [SELECT Id FROM Contact WHERE LastName = 'Worker'].Id;
+        update new Contact(Id = second, ReportsToId = null);
+        update new Contact(Id = first, ReportsToId = second);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts';
+        q.excludeChildren = 'all';
+        start(q);
+        DeepCloneBackground.fullPart = 1;
+        worker(1, null).doPart();
+        Assert.areEqual(2, made(), 'The account and the first contact.');
+        Assert.isNull([SELECT ReportsToId FROM Contact WHERE LastName = 'Boss' AND Account.Name = 'Clone Copy'].ReportsToId, 'Its manager has no copy yet, so the link waits.');
+
+        // While it waits, the source gets a manager from outside the clone.
+        update new Contact(Id = first, ReportsToId = outside.Id);
+        Clone_Job__c done = runToTheEnd(1);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        Contact copy = [SELECT ReportsToId FROM Contact WHERE LastName = 'Boss' AND AccountId = :done.New_Root_Id__c];
+        Assert.areEqual(outside.Id, copy.ReportsToId, 'The copy has the manager its source has now. It does not end without one.');
+    }
+
+    @isTest
     static void shouldNameNoNewRecord_WhenChildrenAreCopiedIntoARecord() {
         Account target = new Account(Name = 'Clone Target');
         DeepCloneTestData.save(new List<SObject>{ target });
@@ -224,6 +276,20 @@ private class DeepCloneBackgroundTest {
     }
 
     @isTest
+    static void shouldKeepFewWarnings_WhenThereAreMany() {
+        Clone_Job__c running = start(plan());
+        DeepCloneBackground.Work w = (DeepCloneBackground.Work) JSON.deserialize(running.Work__c, DeepCloneBackground.Work.class);
+        w.startedAt = Datetime.now().addDays(-1);   // the next parts have two warnings of their own to add
+        for (Integer i = 0; i < 19; i++) { w.warnings.add('Warning ' + i); }
+        update as system new Clone_Job__c(Id = running.Id, Work__c = JSON.serialize(w));
+        Clone_Job__c done = runToTheEnd(200);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        Assert.isTrue(done.Result__c.contains('Warning 18'), done.Result__c);
+        Assert.isTrue(done.Result__c.contains('more warnings than a clone job can keep'), 'It says that some were left out: ' + done.Result__c);
+        Assert.areEqual(1, done.Result__c.countMatches('source records were edited while the clone was running'), 'Twenty are kept, then one line for the rest: ' + done.Result__c);
+    }
+
+    @isTest
     static void shouldWarn_WhenSalesforceFillsABlockedValueAgain() {
         // A case takes its account from its contact.
         DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ new Clone_Rule__mdt(Object__c = 'Case', Field__c = 'AccountId') };
@@ -271,6 +337,46 @@ private class DeepCloneBackgroundTest {
         Assert.isTrue(failed.Error__c.contains('moved to another parent'), failed.Error__c);
         Assert.areEqual(1, [SELECT COUNT() FROM Contact WHERE AccountId = :other.Id], 'No copy landed on the account outside the plan.');
         Assert.areEqual(2, [SELECT COUNT() FROM Contact], 'No copy is left anywhere.');
+    }
+
+    @isTest
+    static void shouldDeleteWhatItMade_WhenASourceMovesBetweenTwoParentsOfThePlan() {
+        Id first = [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id;
+        Id second = [SELECT Id FROM Contact WHERE LastName = 'Worker'].Id;
+        Id sourceCase = [SELECT Id FROM Case WHERE Subject = 'Parent case'].Id;
+        update new Case(Id = sourceCase, ContactId = first);
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts, Contacts.Cases';
+        q.excludeChildren = 'all';
+        start(q);
+        worker(200, null).doPart();
+        Assert.areEqual(3, made(), 'The account and both contacts have been copied.');
+
+        // Both contacts are part of the plan and have a copy. The case moves from one to the other.
+        update new Case(Id = sourceCase, ContactId = second);
+        Clone_Job__c failed = runToTheEnd(200);
+        assertNothingLeft(failed);
+        Assert.isTrue(failed.Error__c.contains('moved to another parent'), failed.Error__c);
+        Assert.areEqual(2, [SELECT COUNT() FROM Case], 'No copy of the case under the wrong contact, or anywhere.');
+        Assert.areEqual(second, [SELECT ContactId FROM Case WHERE Id = :sourceCase].ContactId, 'The source keeps its edit.');
+    }
+
+    @isTest
+    static void shouldDeleteWhatItMade_WhenASourceNoLongerFitsTheFilter() {
+        Id deal = [SELECT Id FROM Opportunity WHERE Name = 'Open deal'].Id;
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Opportunities';
+        q.excludeChildren = 'all';
+        q.childFilters = 'Opportunities=IsClosed = false';
+        start(q);
+        Assert.areEqual(1, made(), 'Only the account has been copied.');
+
+        // The plan was for open deals only. This one is won before its part runs.
+        update new Opportunity(Id = deal, StageName = DeepCloneTestData.WON_STAGE);
+        Clone_Job__c failed = runToTheEnd(200);
+        assertNothingLeft(failed);
+        Assert.isTrue(failed.Error__c.contains('no longer fits the filter of the plan (IsClosed = false)'), failed.Error__c);
+        Assert.areEqual(2, [SELECT COUNT() FROM Opportunity], 'No won deal was added.');
     }
 
     @isTest
@@ -324,6 +430,22 @@ private class DeepCloneBackgroundTest {
     }
 
     @isTest
+    static void shouldNameTheKindOfError_WhenLinkingFails() {
+        DmlException failure;
+        try {
+            insert new Contact();
+        } catch (DmlException e) {
+            failure = e;
+        }
+        Test.startTest();
+        String text = DeepCloneEngine.linkError('Contact', failure);
+        Test.stopTest();
+        // The background waits and tries again when it reads UNABLE_TO_LOCK_ROW, so the kind of error must be in the text.
+        Assert.isTrue(text.contains('linking them to each other failed. ' + failure.getDmlType(0) + ': '), text);
+        Assert.isTrue(text.contains('REQUIRED_FIELD_MISSING'), text);
+    }
+
+    @isTest
     static void shouldSayCleanupIsNeeded_WhenTheUndoFailsToo() {
         start(plan());
         worker(1, null).afterPart(LIMIT_ERROR);
@@ -335,6 +457,31 @@ private class DeepCloneBackgroundTest {
         DeepCloneRun.Response r = DeepCloneTestData.run(failed.Name, 0);
         Assert.areEqual('CleanupNeeded', r.status, r.resultMessage);
         Assert.isTrue(r.resultMessage.contains('still exist'), 'Nobody is told that nothing was saved: ' + r.resultMessage);
+        Assert.areEqual('CleanupNeeded', job().Status__c, 'A call that starts plans does not touch this job.');
+    }
+
+    @isTest
+    static void shouldCloseTheJob_WhenTheCleanupIsContinued() {
+        start(plan());
+        worker(200, null).doPart();
+        worker(200, null).doPart();
+        Assert.areEqual(5, made(), 'The account, the cases and the contacts.');
+        worker(1, null).afterPart(LIMIT_ERROR);
+        worker(1, null).afterPart(LIMIT_ERROR);
+        Clone_Job__c failed = job();
+        Assert.areEqual('CleanupNeeded', failed.Status__c, 'The undo gave up: ' + failed.Error__c);
+        Assert.isTrue(failed.Error__c.contains('still exist: 5'), failed.Error__c);
+
+        // Someone deletes one of the records by hand, then asks to continue the job.
+        delete [SELECT Id FROM Case WHERE Subject = 'Child case' AND Account.Name = 'Clone Copy'];
+        DeepCloneRun.Response r = DeepCloneTestData.continueJob(failed.Name);
+        Assert.areEqual('Undoing', r.status, r.resultMessage);
+        Assert.isTrue(r.resultMessage.contains('cleanup has been started again'), r.resultMessage);
+        Clone_Job__c closed = runToTheEnd(200);
+        assertNothingLeft(closed);
+        Assert.isFalse(closed.Error__c.contains('could NOT be deleted'), 'The note about what was left is gone: ' + closed.Error__c);
+        Assert.areEqual(2, [SELECT COUNT() FROM Case], 'Only the source cases.');
+        Assert.areEqual('Failed', DeepCloneTestData.check(closed.Name).status, 'Nothing is left, and the job says so.');
     }
 
     // ---- one chain per job ------------------------------------------------------------------
@@ -371,7 +518,13 @@ private class DeepCloneBackgroundTest {
         Assert.isTrue(job().Stopped__c, 'Still stopped after a look.');
         Assert.isTrue(DeepCloneTestData.preview(plan()).summary.contains(stopped.Name + ' is an earlier clone job that has stopped'), 'The next preview mentions it.');
 
-        DeepCloneRun.Response r = DeepCloneTestData.run(stopped.Name, 0);
+        // A yes to another plan must not set this job in motion: a call that starts plans leaves it alone.
+        DeepCloneRun.Response untouched = DeepCloneTestData.run(stopped.Name, 0);
+        Assert.areEqual('Stopped', untouched.status, untouched.resultMessage);
+        Assert.isTrue(job().Stopped__c, 'Still stopped: nothing was continued.');
+        Assert.isNull(job().Chain__c, 'No chain was started.');
+
+        DeepCloneRun.Response r = DeepCloneTestData.continueJob(stopped.Name);
         Assert.areEqual('Running', r.status, r.resultMessage);
         Assert.isTrue(r.resultMessage.contains('started again'), r.resultMessage);
         Clone_Job__c again = job();

@@ -147,14 +147,19 @@ public with sharing class DeepClonePreview {
         return resp;
     }
 
-    /** A background job that has stopped waits for its user. A user who comes back for another clone hears about it here. */
+    /**
+     * A background job that has stopped waits for its user. A user who comes back for another clone hears
+     * about it here, as a fact and not as a second question: the answer to this plan is about this plan only.
+     */
     private static String stoppedJobs() {
         Id me = UserInfo.getUserId();
         List<String> names = new List<String>();
         for (Clone_Job__c job : [SELECT Name FROM Clone_Job__c WHERE CreatedById = :me AND Stopped__c = true WITH SYSTEM_MODE ORDER BY CreatedDate DESC LIMIT 5]) {
             names.add(job.Name);
         }
-        return names.isEmpty() ? '' : '\n\nAlso tell the user: ' + String.join(names, ', ') + (names.size() == 1 ? ' is an earlier clone job that has' : ' are earlier clone jobs that have') +
-            ' stopped before finishing. Nothing is working on ' + (names.size() == 1 ? 'it' : 'them') + '. Ask whether to continue.';
+        Boolean one = names.size() == 1;
+        return names.isEmpty() ? '' : '\n\nFor the user to know, after the plan and not as a question: ' + String.join(names, ', ') +
+            (one ? ' is an earlier clone job that has' : ' are earlier clone jobs that have') + ' stopped before finishing. Confirming this plan does not continue ' +
+            (one ? 'it. It goes' : 'them. Each goes') + ' on only when the user asks to continue it by its number.';
     }
 }

@@ -12,6 +12,9 @@
  * Templates are read and written here in system mode: access to this class, which comes with the Deep
  * Clone User permission set, is the gate. Their content only ever comes from a plan the engine has
  * checked. Renaming and deleting happens on the Clone Templates tab, by the owner.
+ *
+ * A template is shared: everyone who may use the agent sees its field values and filters. Whether a value
+ * belongs to one record or one person is for the agent to notice and ask about before it saves.
  */
 public with sharing class DeepCloneTemplate {
 
@@ -119,6 +122,7 @@ public with sharing class DeepCloneTemplate {
         resp.ok = true;
         resp.message = 'Template "' + name + '" for ' + objectName + ' was ' + (mine == null ? 'saved' : 'replaced') + '. It ' + holds + '.' +
             (String.isBlank(p.targetParent) ? '' : ' The record the children were copied into is not part of a template.') +
+            '\nEveryone who can use the Deep Clone Agent can see and use this template, with the field values and filters in it.' +
             '\nTo use it, name it when cloning a ' + objectName + ' record. Its owner can rename or delete it on the Clone Templates tab.';
     }
 
@@ -155,11 +159,20 @@ public with sharing class DeepCloneTemplate {
         String objectName = sourceId.getSObjectType().getDescribe().getName();
         String name = templateName.trim();
         Id me = UserInfo.getUserId();
-        Clone_Template__c pick;
-        // The user's own template first, then the one changed last.
-        for (Clone_Template__c t : [SELECT Name, Plan__c, OwnerId FROM Clone_Template__c WHERE Name = :name AND Object__c = :objectName
+        // Saving refuses a name that is taken, but a template can be renamed on its tab. Two with one name:
+        // the user's own is meant, when there is exactly one. Otherwise nobody can tell, and nothing is guessed.
+        List<Clone_Template__c> mine = new List<Clone_Template__c>();
+        List<Clone_Template__c> others = new List<Clone_Template__c>();
+        Set<String> owners = new Set<String>();
+        for (Clone_Template__c t : [SELECT Name, Plan__c, OwnerId, Owner.Name FROM Clone_Template__c WHERE Name = :name AND Object__c = :objectName
                                     WITH SYSTEM_MODE ORDER BY LastModifiedDate DESC]) {
-            if (pick == null || (t.OwnerId == me && pick.OwnerId != me)) { pick = t; }
+            if (t.OwnerId == me) { mine.add(t); } else { others.add(t); }
+            owners.add(t.Owner.Name);
+        }
+        Clone_Template__c pick = mine.size() == 1 ? mine[0] : (mine.isEmpty() && others.size() == 1 ? others[0] : null);
+        if (pick == null && mine.size() + others.size() > 1) {
+            return 'There is more than one clone template "' + name + '" for ' + objectName + ' (owned by ' + String.join(new List<String>(owners), ', ') +
+                '), so it is not clear which one is meant. One of them has to be renamed or deleted on the Clone Templates tab first.';
         }
         if (pick == null) {
             List<String> names = new List<String>();

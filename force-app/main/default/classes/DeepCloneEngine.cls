@@ -7,13 +7,19 @@
  * here throws, and the caller rolls everything back.
  *
  * run() copies a whole plan in one transaction. DeepCloneBackground copies a large plan part by
- * part with the same methods: saveUnits() for the records, finishUnits() for what is left.
+ * part with the same methods: checkUnchanged() and saveUnits() for the records, linkNow() and
+ * finishUnits() for the lookups between them.
+ *
+ * Which records are copied, and under which parent, is what the plan said: a source record that is gone,
+ * no longer fits the filter of the plan or hangs under another parent stops the clone. Field values are
+ * read when a record is copied.
  *
  * Lookups:
- *   - to the parent in this tree          -> the new parent, and nothing else: a source record that
- *                                            no longer hangs under its parent stops the clone
- *   - to another record in this tree      -> the new copy (patched in a second pass when that
- *                                            copy does not exist yet, e.g. a self-hierarchy)
+ *   - to the parent in this tree          -> the copy of the parent it had in the plan
+ *   - to another record in this tree      -> the new copy. When that copy does not exist yet (a
+ *                                            self-hierarchy), the lookup is set as soon as it does: in the
+ *                                            same transaction, or, for a copy made in a later part of a
+ *                                            background clone, at the end, from the source as it is then
  *   - to a record outside this tree       -> the same record as the source
  */
 public with sharing class DeepCloneEngine {
@@ -44,8 +50,6 @@ public with sharing class DeepCloneEngine {
         public Result res = new Result();
         /** per copy: source record -> its new record */
         public List<Map<Id, Id>> idMaps = new List<Map<Id, Id>>();
-        /** fields left empty at first because the record they point at had no copy yet */
-        public Set<String> waitingFields = new Set<String>();
         /** set in the background: a source edited after this moment gets a warning */
         public Datetime startedAt;
         private List<Deferred> deferred = new List<Deferred>();
@@ -130,9 +134,16 @@ public with sharing class DeepCloneEngine {
     private static Rules rulesFor(DeepClonePlan.Resolved r, DeepClonePlan.Node n, DeepClonePlan.ObjInfo info) {
         Rules out = new Rules();
         String key = n.objectName.toLowerCase();
+        // First what is said about the object, then, for the top record, what is said about the record itself:
+        // the second one wins, also when it leaves a field empty that the first one gave a value.
         for (String rule : new List<String>{ key, DeepClonePlan.ROOT }) {
             if (rule == DeepClonePlan.ROOT && n.depth > 0) { continue; }
-            if (r.clearByObject.containsKey(rule)) { out.clears.addAll(r.clearByObject.get(rule)); }
+            if (r.clearByObject.containsKey(rule)) {
+                out.clears.addAll(r.clearByObject.get(rule));
+                if (rule == DeepClonePlan.ROOT) {
+                    for (String f : r.clearByObject.get(rule)) { out.sets.remove(f); }
+                }
+            }
             if (r.setByObject.containsKey(rule)) { out.sets.putAll(r.setByObject.get(rule)); }
         }
         if (r.neverByObject.containsKey(key)) { out.clears.addAll(r.neverByObject.get(key)); }
@@ -141,12 +152,58 @@ public with sharing class DeepCloneEngine {
         return out;
     }
 
-    private static Map<Id, SObject> readByIds(String objectName, Set<String> fields, List<Unit> units) {
+    private static Map<Id, SObject> readByIds(String objectName, Set<String> fields, List<Unit> units, String filter) {
         Set<Id> ids = new Set<Id>();
         for (Unit u : units) { ids.add(u.sourceId); }
         return new Map<Id, SObject>(Database.queryWithBinds(
-            'SELECT ' + String.join(new List<String>(fields), ', ') + ' FROM ' + objectName + ' WHERE Id IN :ids',
+            'SELECT ' + String.join(new List<String>(fields), ', ') + ' FROM ' + objectName + ' WHERE Id IN :ids' +
+            (filter == null ? '' : ' AND (' + filter + ')'),
             new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE));
+    }
+
+    /** A source record of the plan that can no longer be read the way the plan found it. */
+    private static String gone(DeepClonePlan.Node n, Id sourceId) {
+        return 'The source record ' + sourceId + ' (' + label(n) + ') was deleted, ' +
+            (n.filter == null ? '' : 'no longer fits the filter of the plan (' + n.filter + '), ') +
+            'or you lost access to it, while the clone was running.';
+    }
+
+    /** Without the lookup to its parent a copy would hang nowhere, so it must still be a field this user can set. */
+    private static void requireParentField(DeepClonePlan.Node n, DeepClonePlan.ObjInfo info) {
+        if (n.depth > 0 && !info.copyFields.contains(n.parentField)) {
+            throw new CloneException('You can no longer set ' + n.objectName + ' > ' + n.parentField +
+                ', the field that puts the copies of ' + label(n) + ' under their new parent.');
+        }
+    }
+
+    /**
+     * Background only: a part is copied minutes after the plan was made. The plan kept one short hash for
+     * every group of source records: each record with the parent it hangs under (Node.links). The groups
+     * this part takes from are read again. Every record must still be there, under the same parent. What
+     * is read is kept in the plan, and saveUnits holds each record against it.
+     */
+    public static void checkUnchanged(Context ctx, DeepClonePlan.Node n, Set<Integer> groups) {
+        if (n.depth == 0 || n.links.isEmpty()) { return; }
+        requireParentField(n, DeepClonePlan.info(n.objectName));
+        for (Integer g : groups) {
+            List<Id> ids = new List<Id>();
+            for (Integer i = g * DeepClonePlan.LINK_GROUP; i < n.sourceIds.size() && i < (g + 1) * DeepClonePlan.LINK_GROUP; i++) {
+                ids.add(n.sourceIds[i]);
+            }
+            Map<Id, Id> parentOf = new Map<Id, Id>();
+            for (SObject row : Database.queryWithBinds('SELECT Id, ' + n.parentField + ' FROM ' + n.objectName + ' WHERE Id IN :ids',
+                    new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE)) {
+                parentOf.put(row.Id, (Id) row.get(n.parentField));
+            }
+            for (Id i : ids) {
+                if (!parentOf.containsKey(i)) { throw new CloneException(gone(n, i)); }
+            }
+            if (DeepClonePlan.linkHash(n.sourceIds, g, parentOf) != n.links[g]) {
+                throw new CloneException('A source record of ' + label(n) + ' was moved to another parent while the clone was running. ' +
+                    'Its copy would not have landed where the plan showed it.');
+            }
+            ctx.r.parentOf.putAll(parentOf);
+        }
     }
 
     /** Makes the records of these units, all of one level, and remembers their new Ids in the context. */
@@ -154,6 +211,7 @@ public with sharing class DeepCloneEngine {
         DeepClonePlan.Resolved r = ctx.r;
         Result res = ctx.res;
         DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
+        requireParentField(n, info);
         String key = n.objectName.toLowerCase();
         Rules rules = rulesFor(r, n, info);
         Set<String> clears = rules.clears;
@@ -170,16 +228,15 @@ public with sharing class DeepCloneEngine {
         if (draftOnly) { selectFields.add('StatusCode'); }
         Boolean checkEdits = ctx.startedAt != null && DeepClonePlan.hasStamp(info);
         if (checkEdits) { selectFields.add('LastModifiedDate'); }
-        Map<Id, SObject> rows = readByIds(n.objectName, selectFields, units);
+        // Read with the filter of the plan: a record that no longer fits it is not copied, it stops the clone.
+        Map<Id, SObject> rows = readByIds(n.objectName, selectFields, units, n.filter);
         if (info.settable.containsKey('ownerid')) { findInactiveOwners(rows.values()); }
 
         // ---- build the copies, field by field -----------------------------------------------
         List<SObject> fresh = new List<SObject>();
         for (Unit unit : units) {
             SObject row = rows.get(unit.sourceId);
-            if (row == null) {
-                throw new CloneException('The source record ' + unit.sourceId + ' (' + label(n) + ') was deleted, or you lost access to it, while the clone was running.');
-            }
+            if (row == null) { throw new CloneException(gone(n, unit.sourceId)); }
             if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) { warnAboutEdits(ctx, info); }
             Map<Id, Id> idMap = ctx.idMaps[unit.copy];
             SObject c = info.token.newSObject();
@@ -188,10 +245,11 @@ public with sharing class DeepCloneEngine {
                 String lf = f.toLowerCase();
                 Object v = row.get(f);
                 Boolean isParent = f == n.parentField;
-                // The copy goes under the copy of the parent the user saw in the plan, or nowhere.
-                if (isParent && (v == null || !idMap.containsKey((Id) v))) {
+                // The copy goes under the copy of the parent the record had in the plan, or nowhere.
+                if (isParent && (v == null || !idMap.containsKey((Id) v) ||
+                                 (r.parentOf.containsKey(unit.sourceId) && r.parentOf.get(unit.sourceId) != (Id) v))) {
                     throw new CloneException('The source record ' + unit.sourceId + ' (' + label(n) + ') was moved to another parent, or lost its parent, after the plan was made. ' +
-                        'Its copy would have landed on a record that is not part of this clone.');
+                        'Its copy would not have landed where the plan showed it.');
                 }
                 if (!isParent && (clears.contains(lf) || sets.containsKey(lf) || dropped.contains(lf))) { continue; }
                 if (isPerson && lf == 'name') { continue; }
@@ -217,7 +275,6 @@ public with sharing class DeepCloneEngine {
                             d.sourceRef = ref;
                             d.copy = unit.copy;
                             ctx.deferred.add(d);
-                            ctx.waitingFields.add(f);
                             continue;
                         }
                         ctx.warnOnce(key + '.' + lf, info.name + ' > ' + f + ' is required and points at a record that is copied later, so the copies keep pointing at the original record.');
@@ -296,31 +353,59 @@ public with sharing class DeepCloneEngine {
     }
 
     /**
-     * Background only, once all records exist: points the waiting lookups at their copies and returns the
-     * blocked fields whose value came back. run() does the same from memory.
+     * Background only, after saveUnits and in the same transaction: sets the lookups that waited for a copy
+     * which exists by now. Returns the fields that still wait, for a copy that a later part makes.
+     */
+    public static Set<String> linkNow(Context ctx) {
+        linkDeferred(ctx);
+        Set<String> waiting = new Set<String>();
+        for (Deferred d : ctx.deferred) { waiting.add(d.field); }
+        return waiting;
+    }
+
+    /**
+     * Background only, once all records exist: sets the lookups that were still waiting, and returns the
+     * blocked fields whose value came back. run() links from memory instead.
+     *
+     * Which record a waiting lookup pointed at is not kept, so the source is read again. A lookup that is
+     * already set on the copy stays as it is. One that is empty gets what the source says now: the copy of
+     * a record of this clone, or the same record when it lies outside. So a copy never ends with an empty
+     * lookup where its source has one.
      */
     public static Set<String> finishUnits(Context ctx, DeepClonePlan.Node n, Set<String> waiting, List<Unit> units) {
         DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
         Set<String> fields = neverFields(ctx.r, n);
         fields.add('Id');
         fields.addAll(waiting);
+        Boolean contracts = n.objectName == 'Order' && waiting.contains('ContractId');
+        if (contracts) { fields.add('AccountId'); }
         Boolean checkEdits = ctx.startedAt != null && DeepClonePlan.hasStamp(info);
         if (checkEdits) { fields.add('LastModifiedDate'); }
-        Map<Id, SObject> rows = readByIds(n.objectName, fields, units);
+        Map<Id, SObject> rows = readByIds(n.objectName, fields, units, null);
+        Map<Id, SObject> copies = new Map<Id, SObject>();
+        if (!waiting.isEmpty()) {
+            Set<Id> ids = new Set<Id>();
+            for (Unit u : units) { ids.add(ctx.idMaps[u.copy].get(u.sourceId)); }
+            copies.putAll(Database.queryWithBinds('SELECT Id, ' + String.join(new List<String>(waiting), ', ') + ' FROM ' + n.objectName + ' WHERE Id IN :ids',
+                new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE));
+        }
         for (Unit u : units) {
             SObject row = rows.get(u.sourceId);
-            if (row == null) {
+            SObject copy = copies.get(ctx.idMaps[u.copy].get(u.sourceId));
+            if (row == null || (copy == null && !waiting.isEmpty())) {
                 if (waiting.isEmpty()) { continue; }
-                // Without the source there is no telling where the link should point: an incomplete copy must not end as done.
-                throw new CloneException('The source record ' + u.sourceId + ' (' + label(n) + ') was deleted, or you lost access to it, while the clone was running. ' +
-                    'The links of its copy could not be set.');
+                // Without both there is no telling where the link should point: an incomplete copy must not end as done.
+                throw new CloneException('The source record ' + u.sourceId + ' (' + label(n) + ') or its copy was deleted, or you lost access to it, while the clone was running. ' +
+                    'The links of the copy could not be set.');
             }
             if (checkEdits && (Datetime) row.get('LastModifiedDate') > ctx.startedAt) { warnAboutEdits(ctx, info); }
             for (String f : waiting) {
                 Id ref = (Id) row.get(f);
-                if (ref == null || !ctx.idMaps[u.copy].containsKey(ref)) { continue; }
+                if (ref == null || copy.get(f) != null) { continue; }
+                // An order keeps no contract of another account, here as in saveUnits.
+                if (contracts && f == 'ContractId' && DeepClonePlan.losesContract(ctx.r, row)) { continue; }
                 Deferred d = new Deferred();
-                d.rec = info.token.newSObject(ctx.idMaps[u.copy].get(u.sourceId));
+                d.rec = info.token.newSObject(copy.Id);
                 d.field = f;
                 d.sourceRef = ref;
                 d.copy = u.copy;
@@ -328,6 +413,9 @@ public with sharing class DeepCloneEngine {
             }
         }
         linkDeferred(ctx);
+        if (!ctx.deferred.isEmpty()) {
+            throw new CloneException('A lookup of ' + label(n) + ' (' + ctx.deferred[0].field + ') points at a record of this clone that has no copy. The links could not be set.');
+        }
         List<Unit> found = new List<Unit>();
         for (Unit u : units) { if (rows.containsKey(u.sourceId)) { found.add(u); } }
         addNeverCheck(ctx, n, info, rulesFor(ctx.r, n, info), found, rows);
@@ -383,12 +471,20 @@ public with sharing class DeepCloneEngine {
         return [SELECT ApiName FROM OrderStatus WHERE StatusCode = 'Draft' WITH SYSTEM_MODE ORDER BY SortOrder LIMIT 1].ApiName;
     }
 
-    /** Second pass: lookups between records of the tree whose target did not exist at insert. */
+    /**
+     * Second pass: lookups between records of the tree whose target did not exist at insert. What can be
+     * set now is set, the rest stays on the list. A record outside the tree is its own "copy".
+     */
     private static void linkDeferred(Context ctx) {
         Map<Id, SObject> byId = new Map<Id, SObject>();
+        List<Deferred> rest = new List<Deferred>();
         for (Deferred d : ctx.deferred) {
             Id newRef = ctx.idMaps[d.copy].get(d.sourceRef);
-            if (newRef == null || d.rec.Id == null) { continue; }
+            if (newRef == null && !ctx.r.allSourceIds.contains(d.sourceRef)) { newRef = d.sourceRef; }
+            if (newRef == null || d.rec.Id == null) {
+                rest.add(d);
+                continue;
+            }
             SObject u = byId.get(d.rec.Id);
             if (u == null) {
                 u = d.rec.getSObjectType().newSObject(d.rec.Id);
@@ -396,6 +492,7 @@ public with sharing class DeepCloneEngine {
             }
             u.put(d.field, newRef);
         }
+        ctx.deferred = rest;
         Map<String, List<SObject>> byType = new Map<String, List<SObject>>();
         for (SObject u : byId.values()) {
             String t = String.valueOf(u.getSObjectType());
@@ -406,9 +503,18 @@ public with sharing class DeepCloneEngine {
             try {
                 Database.update(byType.get(t), true, AccessLevel.USER_MODE);
             } catch (DmlException e) {
-                throw new CloneException('The copies of ' + t + ' were created, but linking them to each other failed: ' + e.getDmlMessage(0));
+                throw new CloneException(linkError(t, e));
             }
         }
+    }
+
+    /**
+     * With the kind of error in front, as for a failed insert: the background waits and tries again when
+     * it reads UNABLE_TO_LOCK_ROW, and the text Salesforce gives for a lock does not always say so.
+     */
+    @TestVisible
+    private static String linkError(String objectName, DmlException e) {
+        return 'The copies of ' + objectName + ' were created, but linking them to each other failed. ' + e.getDmlType(0) + ': ' + e.getDmlMessage(0);
     }
 
     private static void findInactiveOwners(List<SObject> rows) {
