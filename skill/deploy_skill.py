@@ -19,7 +19,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 API = "v68.0"
-BODY_LIMIT = 3300  # a longer skill makes Coworker slower; its turns time out at 90 seconds
+BODY_LIMIT = 3350  # a longer skill makes Coworker slower; its turns time out at 90 seconds
 
 
 def cli():
