@@ -137,21 +137,21 @@ Download this repository and run the commands from its main folder. Replace `myo
 sf org login web --alias myorg
 ```
 
-**2. Choose which objects can be copied**
-
-Open [Deep_Clone_Agent.agent](force-app/main/default/aiAuthoringBundles/Deep_Clone_Agent/Deep_Clone_Agent.agent) and find this line:
-
-```
-with allowedObjects = "Account,Opportunity,Case,Storefront__c,Menu__c,Marketing_Event__c"
-```
-
-The last three come from the demo org. Replace them with your own objects, or remove them. Only the record you start from has to be on this list, not its related records.
-
-**3. Deploy the code**
+**2. Deploy the code**
 
 ```bash
 sf project deploy start -o myorg --source-dir force-app/main/default/objects --source-dir force-app/main/default/classes --source-dir force-app/main/default/layouts --source-dir force-app/main/default/tabs --source-dir force-app/main/default/notificationtypes --source-dir force-app/main/default/lwc --source-dir force-app/main/default/quickActions
 ```
+
+**3. Choose which objects can be copied**
+
+```bash
+sf apex run -o myorg -f scripts/default_settings.apex
+```
+
+This allows accounts, opportunities and cases, and lets a copy go 8 levels down. Until you run it, nothing can be copied.
+
+To change the list or the number, open **Setup**, search for **Custom Settings**, and click **Manage** next to **Deep Clone Settings**. **Allowed Objects** takes API names separated by commas, such as `Account,Opportunity,Case,Storefront__c`. Only the record you start from has to be on the list, not its related records. A change works at once. More in the [reference](docs/REFERENCE.md#change-the-limits).
 
 **4. Turn on the agent**
 
@@ -192,7 +192,9 @@ If your record page uses Dynamic Actions, add **Deep Clone** in the Lightning Ap
 
 **Updating later**
 
-Download the newer version and repeat steps 3, 4 and 5, and step 6 if you use Coworker. Your clone rules, templates and clone jobs stay as they are.
+Download the newer version and repeat steps 2, 4 and 5, and step 6 if you use Coworker. Your settings, clone rules, templates and clone jobs stay as they are.
+
+If your version still had the list of objects in the agent file, run step 3 once as well. From then on the list is in the Deep Clone Settings, and the agent file no longer holds it.
 
 Let background copies finish before you update. A copy that is still running or has stopped can't be finished by a newer version: if you continue it after the update, it is taken back, and you ask for a new plan.
 
@@ -212,14 +214,14 @@ It worked if you see this near the end:
 SMOKE TEST PASSED. Everything above was rolled back.
 ```
 
-It uses your newest account. To test another record, put its Id at the top of [smoke_test.apex](scripts/smoke_test.apex).
+It uses your newest account, so Account must be on the list of step 3. To test another record, put its Id at the top of [smoke_test.apex](scripts/smoke_test.apex).
 
 ### 2. Run the Apex tests
 
-171 tests, covering 93% of the code. They create their own data and leave nothing behind.
+183 tests, covering 94% of the code. They create their own data and leave nothing behind.
 
 ```bash
-sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --class-names DeepCloneLevelsTest --class-names DeepCloneAutomationTest --class-names DeepCloneDefaultTemplateTest --code-coverage --result-format human --wait 10
+sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --class-names DeepCloneLevelsTest --class-names DeepCloneAutomationTest --class-names DeepCloneDefaultTemplateTest --class-names DeepCloneSettingsTest --code-coverage --result-format human --wait 10
 ```
 
 ### 3. Try to break it in the chat
@@ -297,7 +299,9 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 
 | You see | Do this |
 |---|---|
-| "is not on the list of objects that may be deep cloned" | Add the object in step 2 of the setup, then repeat step 4 |
+| "is not on the list of objects that may be deep cloned" | An admin adds the object to **Allowed Objects** in the Deep Clone Settings (setup step 3). It works at once |
+| "No object may be deep cloned yet" or "How many levels one clone may copy is not set" | The Deep Clone Settings are empty. Run setup step 3, or fill them in |
+| "An admin changed the Deep Clone settings since…" | The list of objects or the number of levels changed after your plan. Ask for a new plan |
 | "The records to copy have changed since…" or "An admin changed the rules…" | Someone added, removed or edited a record, or changed a rule, after your plan. Ask for a new plan |
 | "Too many SOQL queries" | Your org's automation is too heavy for one go. Nothing was copied. Say yes when the agent offers the background |
 | A background copy seems stuck | Ask the agent how far the job is. If it has stopped, the agent says so. Say "continue" and it goes on where it stopped |
@@ -319,6 +323,7 @@ More in the [reference](docs/REFERENCE.md#troubleshooting).
 ## Good to know
 
 - One copy can have up to 5,000 records, 25 related lists and 8 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
+- An admin chooses the objects that can be copied and the number of levels in Setup, in the **Deep Clone Settings**, for everyone or for one profile or user. That needs no change to the agent.
 - People can copy only what they are allowed to see and create.
 - There is no undo button. Use the clean-up script above. If you copied related records **into an existing record**, that record was there before: delete only the copies.
 - The button opens Coworker through an address that Salesforce hasn't documented. It worked on 24 December 2026. If Salesforce changes it, the button may stop opening the plan, and typing the request still works. See the [reference](docs/REFERENCE.md#the-button).

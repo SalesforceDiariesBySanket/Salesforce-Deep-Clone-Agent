@@ -88,8 +88,8 @@ private class DeepClonePlanRefusalTest {
     @isTest
     static void shouldRefuse_WhenObjectIsNotAllowed() {
         DeepClonePreview.Request q = plan();
-        q.allowedObjects = 'Case';
-        assertRefused(q, 'is not on the list of objects');
+        DeepCloneTestData.settings(3, 'Case');
+        assertRefused(q, 'Account is not on the list of objects that may be deep cloned (Case). An admin adds objects to that list in Setup, under Custom Settings, Deep Clone Settings.');
     }
 
     @isTest
@@ -123,7 +123,7 @@ private class DeepClonePlanRefusalTest {
     static void shouldRefuse_WhenPathIsTooDeep() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Contacts, Contacts.Cases';
-        q.maxDepth = 1;
+        DeepCloneTestData.levels(1);
         assertRefused(q, 'One clone copies at most 1 levels');
     }
 

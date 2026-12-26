@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Max_Levels__c</fullName>
+    <description>How many levels of related records below the record one clone may copy. A backstop: the plan says when it stops there. Read by DeepClonePlan.loadSettings.</description>
+    <externalId>false</externalId>
+    <inlineHelpText>How many levels of related records below the record one clone may copy, from 1. The plan says when it stops there. Empty on a profile or user: the organization&apos;s number is used.</inlineHelpText>
+    <label>Max Levels</label>
+    <precision>2</precision>
+    <required>false</required>
+    <scale>0</scale>
+    <type>Number</type>
+    <unique>false</unique>
+</CustomField>

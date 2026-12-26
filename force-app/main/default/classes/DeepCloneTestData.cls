@@ -43,12 +43,27 @@ public class DeepCloneTestData {
             Status = [SELECT ApiName FROM OrderStatus WHERE StatusCode = 'Draft' LIMIT 1].ApiName);
     }
 
+    /** The objects a test may clone, unless it says otherwise. */
+    public static final String OBJECTS = 'Account,Opportunity,Case,Order';
+
+    /**
+     * The admin settings a test runs under, in place of the org's own Deep Clone Settings: how many
+     * levels below the record a clone may copy, and the objects that may be cloned.
+     */
+    public static void settings(Integer levels, String objects) {
+        DeepClonePlan.settingsForTest = new Deep_Clone_Settings__c(Max_Levels__c = levels, Allowed_Objects__c = objects);
+    }
+
+    public static void levels(Integer levels) {
+        settings(levels, OBJECTS);
+    }
+
+    /** A request under three levels and the usual objects, unless the test has set its own settings. */
     public static DeepClonePreview.Request request(Id sourceId) {
         DeepClonePreview.Request q = new DeepClonePreview.Request();
         q.sourceRecord = sourceId;
-        q.maxDepth = 3;
         q.maxRecords = 500;
-        q.allowedObjects = 'Account,Opportunity,Case,Order';
+        if (DeepClonePlan.settingsForTest == null) { levels(3); }
         return q;
     }
 

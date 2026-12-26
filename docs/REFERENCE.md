@@ -24,7 +24,7 @@ The details behind the [README](../README.md). For the design itself, see the [a
 | Automation's records are not doubled | Before a related list is copied under new records, the clone checks that the list is still empty there. If Salesforce or your automation has already made records in it, the clone stops, saves nothing, and asks what you want. |
 | Your access only | You can copy only what you can read and create. |
 | Admin rules | Objects and fields with a Clone Rule are never copied, whoever asks. |
-| Limits | 5,000 records, 25 related lists, 8 levels of children, and only the objects on a list. A plan over the first two is refused and names the number. At the level limit the plan stops and names the lists that hold records further down. |
+| Limits | 5,000 records, 25 related lists, 8 levels of children, and only the objects on a list. A plan over the first two is refused and names the number. At the level limit the plan stops and names the lists that hold records further down. The list of objects and the number of levels are an admin's settings. If they change after a preview, that plan no longer runs. |
 | Templates add nothing | A template holds choices only. It can't change a limit, a rule or anyone's access. That goes for the default template an admin sets, too. |
 
 ## What is copied
@@ -87,19 +87,36 @@ The **Deep Clone** button opens Coworker with the skill and the record. Coworker
 
 ## Change the limits
 
-The limits are plain values in [Deep_Clone_Agent.agent](../force-app/main/default/aiAuthoringBundles/Deep_Clone_Agent/Deep_Clone_Agent.agent). Edit them, then repeat [step 4 of the setup](../README.md#setup).
+### In Setup: the objects and the levels
+
+Two limits are an admin's choice for the org. They are in the **Deep Clone Settings**: in Setup, search for **Custom Settings** and click **Manage** next to **Deep Clone Settings**.
+
+| Setting | After setup step 3 | Meaning |
+|---|---|---|
+| **Allowed Objects** | `Account,Opportunity,Case` | Objects you can start a clone from: API names separated by commas, 255 characters at most. Related records need not be on the list |
+| **Max Levels** | 8 | Levels of children below the record, from 1 to 99. A backstop: the plan says when it stops there and which lists go on |
+
+- **They work at once.** You don't change or publish the agent.
+- **Who can change them:** anyone with the Customize Application permission. The agent can't, and nobody can in the chat.
+- **A plan made before the change doesn't run.** If either value changes between a preview and its run, the run is refused and the user needs a new preview. A clone that is already running in the background finishes under the values it started with.
+- **Other values for some people.** The values under **Default Organization Level Value** hold for everyone. Add a row for a profile or a user to give them other values. A field left empty on that row uses the organization's value.
+- **Nothing set, nothing cloned.** There are no defaults in the code. If a value is empty, every plan is refused and says where to set it.
+- **They don't travel with a deployment.** The values are data. In another org, run [setup step 3](../README.md#setup) or type them in.
+- **A higher number of levels is not a wider gate.** A deeper plan still stops at 25 related lists and 5,000 records. The deepest clone that was run had six levels.
+
+### In the agent file: the rest
+
+The other limits follow from what Salesforce can do in one transaction, not from how an org wants to work. They are plain values in [Deep_Clone_Agent.agent](../force-app/main/default/aiAuthoringBundles/Deep_Clone_Agent/Deep_Clone_Agent.agent). Edit them, then repeat [step 4 of the setup](../README.md#setup).
 
 | Value | Now | Meaning |
 |---|---|---|
-| `allowedObjects` | 6 objects | Objects you can start a clone from |
-| `maxDepth` | 8 | Levels of children below the record. A backstop: the plan says when it stops there and which lists go on |
 | `maxRecords` | 5000 | Most records one clone may create. More than 5,000 isn't possible |
 | `maxLists` | 25 | Most related lists one clone may copy. Each level of a list that is copied at all levels counts as one |
 | `backgroundAbove` | 500 | A clone with more records than this runs in the background |
 | `draftValidMinutes` | 60 | How long a preview stays valid |
 | `minReadSeconds` | 15 | Shortest time between a preview and its run |
 
-A plan that was previewed before you changed a limit keeps the old value for the hour it stays valid.
+A plan that was previewed before you changed one of these keeps the old value for the hour it stays valid.
 
 Raising `maxLists` above 25 helps little. A plan is worked out while you wait, in one Salesforce transaction. In the test, a plan with 25 lists used 80 of the 85 queries a plan may use. A much wider plan is refused as "too many related lists and records to work out in one go". Clone in two steps instead.
 
@@ -172,6 +189,9 @@ The undo deletes only records the job itself created, newest first, also when yo
 - **A wide plan checks less.** A plan with many related lists has no room left to check each list for records you can't see. In the test with 25 lists, almost none could be checked. The plan names up to five lists it didn't check and counts the rest. The section with related records that are not included can be short or missing.
 - **The automation check sees only what exists at that moment.** It looks right before a list is copied. Automation that makes its records later, in a queued job or a scheduled flow, isn't caught, and that list can end up doubled.
 - **Records that Salesforce makes itself count as automation.** A primary contact role, a default team or a product schedule stops the clone in the same way, and you choose in the same way. In an org with Shared Activities, copied events with invitees may do the same. That wasn't tested, because the test org doesn't have Shared Activities.
+- **The Deep Clone Settings are data.** They aren't part of a deployment or of this repository. Each org gets them from the script in [setup step 3](../README.md#setup) or by hand. The setting keeps who changed it last and when, not what it held before.
+- **Any change to the settings ends the open plans.** That includes a change that wouldn't touch a plan, such as one more object on the list. People who had a plan waiting ask for a new preview.
+- **The list of objects holds 255 characters.** That is about ten to twenty API names.
 - **The level limit names lists, not numbers.** The plan says which lists hold records below level 8, not how many records or how many more levels.
 - **A default template reaches everyone.** It applies to every clone of that object that names no template, from every way in. People who don't read the plan get what the admin chose.
 - **Nothing here is specific to CPQ.** Rules for a CPQ package, such as fields that must not be copied or its trigger switch, need an org that has the package.
@@ -189,12 +209,16 @@ The undo deletes only records the job itself created, newest first, also when yo
 - **No undo.** Use the [clean-up script](../README.md#4-remove-the-test-copy).
 - **In the chat, it doesn't know which record page you're on.** Give the name, Id or link, or use the Deep Clone button.
 - **The button depends on an address that Salesforce hasn't documented.** See [the button](#the-button).
+- **In a console app the plan can open behind Coworker's start page.** In the test, a click on the button in a console app made the plan, but Coworker's start page was in front and the conversation was in a second subtab behind it. That happened in 2 of 2 tries, in a browser driven by a script. From a standard app such as Sales the plan showed directly. It was not tried by hand.
 
 ## Troubleshooting
 
 | What you see | What to do |
 |---|---|
-| "is not on the list of objects that may be deep cloned" | Add the object to `allowedObjects`, then publish and activate again. |
+| "is not on the list of objects that may be deep cloned" | Add the object to **Allowed Objects** in the [Deep Clone Settings](#change-the-limits). It works at once. |
+| "No object may be deep cloned yet" | **Allowed Objects** is empty. Run [setup step 3](../README.md#setup), or fill it in. |
+| "How many levels one clone may copy is not set" | **Max Levels** is empty or below 1. Set it in the Deep Clone Settings. |
+| "An admin changed the Deep Clone settings … since clone job … was previewed" | The list of objects or the number of levels changed after the preview. Ask for a new preview. |
 | "The records to copy have changed since…" | A record was added, removed or edited after the preview. Ask for a new preview. |
 | "You do not have access to some records under…" | Those records are left out. For a complete copy, someone with access to all of them has to run the clone. |
 | "An admin changed the rules for what may be copied since…" | Ask for a new preview. |
@@ -219,7 +243,7 @@ The undo deletes only records the job itself created, newest first, also when yo
 | "There is no clone template …" | The message lists the templates for that object. Use one of those names, or save a new template from a plan. |
 | "made 1 … record of its own in …, a list this plan copies" | Saving the copy made records in that list by itself, so copying the list as well would double it. Nothing was saved. Tell the agent to leave the list out, or to copy it in addition. |
 | "This plan covers more than 25 related lists" | Leave some lists out, or copy the record first and some of its lists into the copy in a second step. See [change the limits](#change-the-limits). |
-| "This plan stops 8 levels below the record" | The lists it names hold records further down, and those are not copied. If you need them, an admin can raise `maxDepth`. |
+| "This plan stops 8 levels below the record" | The lists it names hold records further down, and those are not copied. If you need them, an admin can raise **Max Levels** in the [Deep Clone Settings](#change-the-limits). |
 | "was asked for at all levels, but … records have no list of that name below them" | "All levels" only does something for a list that goes on below its own records, such as sub-cases. One level was copied. |
 | "More than one clone template is marked as the default" | Untick **Default for its object** on all but one template of that object. Until then no default is used. |
 | "is the default clone template …, and only an admin can change what it holds" | Save your plan under another name, or ask someone with the `Deep_Clone_Admin` permission set. |
@@ -333,6 +357,21 @@ Added in version 19, on 26 December 2026 (levels, the list limit, the default te
 - An account with five child accounts over four levels, through Coworker with "all levels of its child accounts": 6 records, each child account under the copy of its parent. In 1 of 9 such runs Coworker first asked for every related list, then corrected itself in the same reply and showed the right plan. That left one unused draft. For a new name in the same sentence, see [known limits](#known-limits).
 - The earlier cases again with the old limit of 3 levels, with the same results.
 
+Added in version 21, on 26 December 2026 (the list of objects and the level limit moved from the agent file to the Deep Clone Settings; version 20 was the same with one sentence less in the agent's answer about limits):
+
+- 183 Apex tests in ten classes, 94% coverage. Twelve are new. They read real setting records: nothing set, the levels not set, an object that is not on the list, and a user's own row over the organization's. They also check that a run is refused after either value changed.
+- With no settings in the org, a preview was refused and named the place in Setup. Run in the org and rolled back.
+- A contact was refused. After Contact was added to **Allowed Objects**, the same request gave a plan in the same conversation, without a publish.
+- **Max Levels** set to 2. The plan for an account with child accounts four levels down stopped at level 2 and said where an admin raises the limit. Then the limit was raised to 8 while that plan waited. The yes was refused as "An admin changed the Deep Clone settings", and a new preview copied all four levels, each child account under the copy of its parent.
+- A row for one user with another list. That user's request was refused under the user's own list, and accepted again when the row was gone.
+- The earlier cases again, in conversations with the published agent: the five steps of the README's test, a changed plan with a filter and moved dates, a template saved, listed and used, a default template and "without a template", copying into an existing record, two copies, "everything except", the list of jobs, the automation stop with both ways out, a rule switched on between a plan and its yes, and the 15 seconds of reading time.
+- 601 records in the background, done in under a minute. A second such clone was aborted at 201 of 601 records. Ten minutes later the agent said it had stopped, continued it when asked, and the copy had exactly 600 contacts.
+- Through Coworker: the message the button sends, a change and a yes; a contact, refused with the place in Setup; and all levels of the child accounts.
+- The button itself, clicked on the account page in the Sales app, in a browser driven by a script: plan, changed plan, yes, copy. In a console app the plan opened behind Coworker's start page, see [known limits](#known-limits).
+- The quick check and the clean-up script. The clean-up script removed the copies of all 17 finished test jobs.
+
+**Not tested in version 21:** a row for a profile (a row for a user was), a user without admin rights in a live conversation (an Apex test reads the settings as a standard user), and changing the settings by hand in Setup (they were changed from the command line). The conversations were run on version 20, apart from the answer about limits, the rule switched on between a plan and its yes, and the button, which were run on version 21.
+
 **Not tested in version 19:** the check for automation against a real trigger or flow (it was run against the contact role that Salesforce adds by itself), an org with Shared Activities, anything CPQ, ticking **Default for its object** by hand on the tab, and clicking the button (its message was sent to Coworker from the command line).
 
 **Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). In version 15 the wait for a locked record was run live, but the lock was simulated: a test trigger refused the part with the text Salesforce uses for a locked row. A real lock held by another user was not tested. Five things are covered by the Apex tests only: giving up while the job itself is locked, a job started by an earlier version, a copy that automation deletes during a normal run of up to 500 records, a waiting link whose source lost it while the clone ran, and a copy that can't be read back after its links were set. The 5,000-record clones ran in an org with duplicate rules, but without other automation on contacts. The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
@@ -346,6 +385,7 @@ Added in version 19, on 26 December 2026 (levels, the list limit, the default te
 | `force-app/main/default/objects/Clone_Job__c` | The saved plan and log of each clone, with the list views **All** and **Needs attention** |
 | `force-app/main/default/objects/Clone_Template__c` | The saved templates |
 | `force-app/main/default/objects/Clone_Rule__mdt` | The type for the admin rules |
+| `force-app/main/default/objects/Deep_Clone_Settings__c` | The custom setting with the objects that may be cloned and the number of levels |
 | `examples/` | Three example rules, switched off. Not part of the setup: deploy them once if you want them |
 | `force-app/main/default/tabs` | The tabs **Clone Jobs** and **Clone Templates** |
 | `force-app/main/default/lwc/deepCloneButton` and `quickActions` | The Deep Clone button for accounts, opportunities and cases |
@@ -353,5 +393,5 @@ Added in version 19, on 26 December 2026 (levels, the list limit, the default te
 | `force-app/main/default/notificationtypes` | The notification for a background clone that is done, has failed or has stopped |
 | `force-app/main/default/permissionsets` | `Deep_Clone_User` for everyone who clones, `Deep_Clone_Admin` for whoever sets default templates |
 | `skill/` | The Coworker skill and the script that deploys it |
-| `scripts/` | The smoke test and the clean-up script |
+| `scripts/` | The first values for the Deep Clone Settings, the smoke test and the clean-up script |
 | `docs/AGENT_SPEC.md` | Design, rules and test record |

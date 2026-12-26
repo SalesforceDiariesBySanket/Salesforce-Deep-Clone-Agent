@@ -16,8 +16,8 @@ private class DeepCloneLevelsTest {
 
     /** The top case, up to eight levels deep. Every copied case is marked, so that it can be told from its source. */
     private static DeepClonePreview.Request plan() {
+        DeepCloneTestData.levels(8);
         DeepClonePreview.Request q = DeepCloneTestData.request([SELECT Id FROM Case WHERE Subject = 'Top'].Id);
-        q.maxDepth = 8;
         q.setFields = 'Case.SuppliedName=copy';
         return q;
     }
@@ -131,7 +131,6 @@ private class DeepCloneLevelsTest {
         DeepCloneTemplate.Response saved = DeepCloneTestData.saveTemplate(p.jobNumber, 'Whole tree', false);
         Assert.isTrue(saved.ok && saved.message.contains('copies also Cases*'), saved.message);
         DeepClonePreview.Request again = DeepCloneTestData.request(q.sourceRecord);
-        again.maxDepth = 8;
         again.template = 'Whole tree';
         DeepClonePreview.Response r = preview(again);
         assertSays(r, '- Cases (Case): 4 in 3 levels [requested, all levels]');
@@ -143,10 +142,11 @@ private class DeepCloneLevelsTest {
     static void shouldSayWhatLiesBelow_WhenTheDepthLimitEndsAStarredList() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Cases*';
-        q.maxDepth = 2;
+        DeepCloneTestData.levels(2);
         DeepClonePreview.Response r = preview(q);
         assertSays(r, 'This plan stops 2 levels below the record, the limit for one clone.');
         assertSays(r, 'those are NOT copied: Cases (Case)');
+        assertSays(r, 'An admin can raise the limit in Setup, under Custom Settings, Deep Clone Settings.');
         Assert.areEqual(4, r.recordCount, 'Two levels are copied. C lies below them.');
     }
 
@@ -160,7 +160,7 @@ private class DeepCloneLevelsTest {
         insert new OpportunityContactRole(OpportunityId = deal.Id, ContactId = buyer.Id);
         DeepClonePreview.Request q = DeepCloneTestData.request(a.Id);
         q.includeChildren = 'Opportunities';
-        q.maxDepth = 1;
+        DeepCloneTestData.levels(1);
         DeepClonePreview.Response r = preview(q);
         assertSays(r, 'This plan stops 1 level below the record');
         assertSays(r, 'Opportunities > OpportunityContactRoles (OpportunityContactRole)');
@@ -171,7 +171,7 @@ private class DeepCloneLevelsTest {
     static void shouldSayNothingAboutTheLimit_WhenNothingLiesBelowIt() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Cases*';
-        q.maxDepth = 3;
+        DeepCloneTestData.levels(3);
         DeepClonePreview.Response r = preview(q);
         Assert.isTrue(r.ok, r.summary);
         Assert.areEqual(5, r.recordCount, 'Three levels hold everything.');

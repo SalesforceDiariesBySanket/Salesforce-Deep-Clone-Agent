@@ -15,10 +15,13 @@
 #
 # THE CONTROLS, in three layers
 # ---------------------------------------------------------------------------
-# 1. Limits are literals in the preview call below: max_records and max_lists
-#    (how much one clone may copy), max_depth (a backstop: how far down it looks),
-#    background_above, the list of objects that may be cloned. What is never copied is not here: Apex
-#    reads it from the Clone Rule custom metadata, so this agent cannot change it.
+# 1. Limits. Three are literals in the preview call below, because they follow from
+#    what Salesforce can do in one transaction: max_records and max_lists (how much
+#    one clone may copy) and background_above. Two are an admin's choice for the org
+#    and are not here: the objects that may be cloned, and how many levels down a
+#    clone looks (a backstop). Apex reads those from the Deep Clone Settings custom
+#    setting, and what is never copied from the Clone Rule custom metadata, so this
+#    agent cannot change either.
 # 2. Turn gate: run_clone is not available in the turn that made a preview, so
 #    a preview and its run can never share one turn. The user sees the plan first.
 #    A calling agent can fit two of our turns into one of its own, so the run also
@@ -325,10 +328,13 @@ subagent deep_clone:
               names no template starts from it. Only an admin sets that, on the Clone
               Templates tab. You cannot, and you say so when asked.
 
-              LIMITS: one clone has three limits, set by an admin in this agent: how many
-              records it may create, how many related lists it may copy, and how many levels
-              down it looks. You are not given the numbers. The preview enforces them and
-              names the number when a plan reaches one. Asked about them, say that.
+              LIMITS: one clone has three limits, set by an admin: how many records it may
+              create and how many related lists it may copy, both set in this agent, and how
+              many levels down it looks. That one is in Setup, under Custom Settings, Deep
+              Clone Settings, together with the list of objects that may be cloned. The
+              preview enforces them and names the number when a plan reaches one. Asked
+              about them, say that. Say too that you do not know the numbers or the list
+              yourself, and that nobody can change them in this chat.
 
               Anything that is not about copying a record with its related records: say briefly
               what you do, and ask for the record to copy.
@@ -417,11 +423,9 @@ subagent deep_clone:
                 with copies = ...
                 with template = ...
                 with acceptAutomation = ...
-                with maxDepth = 8
                 with maxRecords = 5000
                 with maxLists = 25
                 with backgroundAbove = 500
-                with allowedObjects = "Account,Opportunity,Case,Storefront__c,Menu__c,Marketing_Event__c"
                 set @variables.job_number = @outputs.jobNumber
                 set @variables.preview_ok = @outputs.ok
                 set @variables.previewed_this_turn = True
@@ -498,17 +502,11 @@ subagent deep_clone:
                     description: "Name of a saved clone template for this object, only when the user named one. Its selections are used; what the other inputs say is added on top and wins. Empty uses the default template an admin set for the object, if there is one. The word none uses no template."
                 acceptAutomation: string
                     description: "Comma-separated child relationship paths that are copied although automation in this org already makes records in them when their parent is saved. Only after a run stopped for that reason and the user chose to copy the list anyway. Otherwise empty."
-                maxDepth: number
-                    description: "How many levels of children below the source record may be copied. A backstop: the plan says when it stops there."
-                    is_required: True
                 maxRecords: number
                     description: "The most records one clone may create."
                     is_required: True
                 maxLists: number
                     description: "The most related lists one clone may copy. Every level of a list that is copied at every level counts as one."
-                allowedObjects: string
-                    description: "Comma-separated API names of the objects whose records may be deep cloned."
-                    is_required: True
                 backgroundAbove: number
                     description: "A clone with more records than this runs in the background, in parts."
             outputs:

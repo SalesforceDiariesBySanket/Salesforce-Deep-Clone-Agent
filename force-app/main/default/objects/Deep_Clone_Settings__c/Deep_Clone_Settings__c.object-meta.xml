@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomObject xmlns="http://soap.sforce.com/2006/04/metadata">
+    <customSettingsType>Hierarchy</customSettingsType>
+    <description>Which objects may be deep cloned, and how many levels below the record one clone looks. The organization's values hold for everyone; a profile or a user can be given other values. The Deep Clone Agent cannot change them. Where nothing is set, nothing may be cloned.</description>
+    <enableFeeds>false</enableFeeds>
+    <label>Deep Clone Settings</label>
+    <visibility>Public</visibility>
+</CustomObject>

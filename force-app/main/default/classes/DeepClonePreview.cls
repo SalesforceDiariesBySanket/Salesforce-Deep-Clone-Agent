@@ -6,8 +6,10 @@
  * selections: the one the request names, or else the default an admin set for the object. The job
  * keeps the result, not the name.
  *
- * maxDepth, maxRecords, maxLists, backgroundAbove and allowedObjects have no defaults here: the
- * agent passes them as literals, so the limits live in one visible place (the agent script).
+ * maxRecords, maxLists and backgroundAbove have no defaults here: the agent passes them as literals,
+ * because they follow from what Salesforce can do in one transaction. Which objects may be cloned and
+ * how many levels down a clone looks are an admin's choice for the org: they are read from the Deep
+ * Clone Settings (custom setting), see DeepClonePlan.loadSettings, and are not inputs of this action.
  */
 public with sharing class DeepClonePreview {
 
@@ -42,14 +44,8 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(label='Accept Automation' description='Optional. Comma-separated child relationship paths that are copied although automation in this org already makes records in them when their parent is saved. Without it, a run stops when it finds such records, because the list would be doubled.')
         public String acceptAutomation;
 
-        @InvocableVariable(required=true label='Max Depth' description='How many levels of children below the source record may be copied.')
-        public Decimal maxDepth;
-
         @InvocableVariable(required=true label='Max Records' description='The most records one clone may create.')
         public Decimal maxRecords;
-
-        @InvocableVariable(required=true label='Allowed Objects' description='Comma-separated API names of the objects whose records may be deep cloned.')
-        public String allowedObjects;
 
         @InvocableVariable(label='Background Above' description='A clone with more records than this runs in the background, in parts. Empty: everything runs in one go.')
         public Decimal backgroundAbove;
@@ -101,10 +97,9 @@ public with sharing class DeepClonePreview {
         p.childFilters = q.childFilters;
         p.targetParent = q.targetParent;
         p.copies = q.copies == null ? 1 : q.copies.intValue();
-        p.maxDepth = q.maxDepth == null ? 0 : q.maxDepth.intValue();
         p.maxRecords = q.maxRecords == null ? 0 : q.maxRecords.intValue();
         p.maxRecords = Math.min(p.maxRecords, DeepCloneBackground.MAX_RECORDS);
-        p.allowedObjects = q.allowedObjects;
+        DeepClonePlan.loadSettings(p);
         p.backgroundAbove = q.backgroundAbove == null ? null : q.backgroundAbove.intValue();
         p.maxLists = q.maxLists == null ? null : q.maxLists.intValue();
         p.acceptAutomation = q.acceptAutomation;

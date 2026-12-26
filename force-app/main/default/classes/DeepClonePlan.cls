@@ -25,9 +25,10 @@ public with sharing class DeepClonePlan {
         public String setFields;
         public String childFilters;
         public Integer copies;
+        /** Admin settings, filled by loadSettings. The request cannot change them. */
         public Integer maxDepth;
-        public Integer maxRecords;
         public String allowedObjects;
+        public Integer maxRecords;
         /** A plan with more records than this is copied in the background, in parts. */
         public Integer backgroundAbove;
         /** The most related lists one clone may copy. Empty: only the Salesforce limits hold. */
@@ -400,7 +401,13 @@ public with sharing class DeepClonePlan {
         ObjInfo rootInfo = info(r.sourceId.getSObjectType());
         r.rootObject = rootInfo.name;
         if (!isAllowed(req.allowedObjects, r.rootObject)) {
-            r.errors.add(r.rootObject + ' is not on the list of objects that may be deep cloned (' + req.allowedObjects + '). An admin adds objects to that list in the agent.');
+            r.errors.add(String.isBlank(req.allowedObjects) ?
+                'No object may be deep cloned yet: the list of objects that may be cloned is empty. An admin fills it in ' + SETTINGS_PLACE + '.' :
+                r.rootObject + ' is not on the list of objects that may be deep cloned (' + req.allowedObjects + '). An admin adds objects to that list in ' + SETTINGS_PLACE + '.');
+            return r;
+        }
+        if (maxDepth < 1) {
+            r.errors.add('How many levels one clone may copy is not set. An admin sets the number in ' + SETTINGS_PLACE + '.');
             return r;
         }
         Set<String> neverObjects = parseList(req.neverCopyObjects);
@@ -899,7 +906,7 @@ public with sharing class DeepClonePlan {
         String stops = 'This plan stops ' + maxDepth + (maxDepth == 1 ? ' level' : ' levels') + ' below the record, the limit for one clone. ';
         if (!r.below.isEmpty()) {
             r.warnings.add(stops + 'These lists hold records further down, and those are NOT copied: ' + String.join(r.below, ', ') +
-                '. An admin can raise the limit in the agent.');
+                '. An admin can raise the limit in ' + SETTINGS_PLACE + '.');
         }
         if (!r.belowUnknown.isEmpty()) {
             r.warnings.add(stops + 'Whether these lists hold records further down could not be checked. If they do, those are NOT copied: ' +
@@ -1649,6 +1656,24 @@ public with sharing class DeepClonePlan {
             if (n.depth > 0 && ('.' + n.path.toLowerCase()).endsWith('.' + name)) { return n.objectName.toLowerCase(); }
         }
         return name;
+    }
+
+    /** Where an admin finds the settings, as the messages name it. */
+    public static final String SETTINGS_PLACE = 'Setup, under Custom Settings, Deep Clone Settings';
+
+    /** Tests set their own settings, so an org's real settings do not change the result. */
+    @TestVisible private static Deep_Clone_Settings__c settingsForTest;
+
+    /**
+     * Reads which objects may be cloned and how many levels down one clone looks, from the Deep Clone
+     * Settings (hierarchy custom setting): the organization's values, or those an admin gave the user's
+     * profile or the user. A field left empty there falls back to the level above. No defaults here:
+     * where nothing is set, nothing may be cloned, and the plan says where to set it.
+     */
+    public static void loadSettings(Request p) {
+        Deep_Clone_Settings__c s = settingsForTest != null ? settingsForTest : Deep_Clone_Settings__c.getInstance();
+        p.allowedObjects = s == null || String.isBlank(s.Allowed_Objects__c) ? null : s.Allowed_Objects__c.trim();
+        p.maxDepth = s == null || s.Max_Levels__c == null ? null : s.Max_Levels__c.intValue();
     }
 
     /** Tests set their own rules, so an org's real rules do not change the result. */

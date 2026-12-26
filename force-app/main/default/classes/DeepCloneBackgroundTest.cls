@@ -308,7 +308,7 @@ private class DeepCloneBackgroundTest {
         Id child = [SELECT Id FROM Case WHERE Subject = 'Child case'].Id;
         DeepCloneTestData.save(new List<SObject>{ new Case(Subject = 'Grandchild case', ParentId = child) });
         DeepClonePreview.Request q = DeepCloneTestData.request([SELECT Id FROM Case WHERE Subject = 'Parent case'].Id);
-        q.maxDepth = 8;
+        DeepCloneTestData.levels(8);
         q.includeChildren = 'Cases*';
         q.setFields = 'Case.SuppliedName=copy';
         q.backgroundAbove = 0;
