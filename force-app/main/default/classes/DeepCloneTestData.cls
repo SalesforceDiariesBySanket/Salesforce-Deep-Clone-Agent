@@ -43,26 +43,30 @@ public class DeepCloneTestData {
             Status = [SELECT ApiName FROM OrderStatus WHERE StatusCode = 'Draft' LIMIT 1].ApiName);
     }
 
-    /** The objects a test may clone, unless it says otherwise. */
-    public static final String OBJECTS = 'Account,Opportunity,Case,Order';
-
     /**
      * The admin settings a test runs under, in place of the org's own Deep Clone Settings: how many
-     * levels below the record a clone may copy, and the objects that may be cloned.
+     * levels below the record a clone may copy. The other limits are wide enough not to matter (500
+     * records, 25 lists, background above 500); a test that is about one of them changes it with
+     * records, lists or backgroundAbove.
      */
-    public static void settings(Integer levels, String objects) {
-        DeepClonePlan.settingsForTest = new Deep_Clone_Settings__c(Max_Levels__c = levels, Allowed_Objects__c = objects);
-    }
-
     public static void levels(Integer levels) {
-        settings(levels, OBJECTS);
+        DeepClonePlan.settingsForTest = new Deep_Clone_Settings__c(Max_Levels__c = levels,
+            Max_Records__c = 500, Max_Lists__c = 25, Background_Above__c = 500);
     }
 
-    /** A request under three levels and the usual objects, unless the test has set its own settings. */
+    private static Deep_Clone_Settings__c current() {
+        if (DeepClonePlan.settingsForTest == null) { levels(3); }
+        return DeepClonePlan.settingsForTest;
+    }
+
+    public static void records(Integer n) { current().Max_Records__c = n; }
+    public static void lists(Integer n) { current().Max_Lists__c = n; }
+    public static void backgroundAbove(Integer n) { current().Background_Above__c = n; }
+
+    /** A request under three levels, unless the test has set its own settings. */
     public static DeepClonePreview.Request request(Id sourceId) {
         DeepClonePreview.Request q = new DeepClonePreview.Request();
         q.sourceRecord = sourceId;
-        q.maxRecords = 500;
         if (DeepClonePlan.settingsForTest == null) { levels(3); }
         return q;
     }

@@ -150,11 +150,11 @@ public with sharing class DeepCloneRun {
                 return resp;
             }
             // The same goes for the settings: a plan made under other settings is not the one an admin allows now.
-            String oldSettings = p.maxDepth + '|' + p.allowedObjects;
+            String oldSettings = DeepClonePlan.settingsKey(p);
             DeepClonePlan.loadSettings(p);
-            if (oldSettings != p.maxDepth + '|' + p.allowedObjects) {
+            if (oldSettings != DeepClonePlan.settingsKey(p)) {
                 resp.status = 'Expired';
-                resp.resultMessage = 'An admin changed the Deep Clone settings (which objects may be cloned, or how many levels) since clone job ' + job.Name +
+                resp.resultMessage = 'An admin changed the Deep Clone settings (one of the limits of a clone) since clone job ' + job.Name +
                     ' was previewed. Nothing was copied. Preview again and confirm the new plan.';
                 return resp;
             }

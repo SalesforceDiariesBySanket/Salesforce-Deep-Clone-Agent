@@ -1,7 +1,7 @@
 // Smoke test: previews and runs one real clone, checks the result, then rolls everything back.
 // Nothing is saved. Run it with:  sf apex run -o <org alias> -f scripts/smoke_test.apex
 //
-// The record's object must be on the list in the Deep Clone Settings (setup step 3 fills them in).
+// The Deep Clone Settings must hold their four limits (setup step 3 fills them in).
 //
 // Put a record Id here, or leave it empty to use the newest account in the org.
 String sourceRecord = '';
@@ -14,7 +14,6 @@ try {
     DeepClonePreview.Request p = new DeepClonePreview.Request();
     p.sourceRecord = sourceRecord;
     p.includeChildren = includeChildren;
-    p.maxRecords = 500;
     DeepClonePreview.Response preview = DeepClonePreview.preview(new List<DeepClonePreview.Request>{ p })[0];
     System.assert(preview.ok, preview.summary);
     report += preview.summary + '\n\n';

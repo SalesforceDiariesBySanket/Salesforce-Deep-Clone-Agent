@@ -6,10 +6,10 @@
  * selections: the one the request names, or else the default an admin set for the object. The job
  * keeps the result, not the name.
  *
- * maxRecords, maxLists and backgroundAbove have no defaults here: the agent passes them as literals,
- * because they follow from what Salesforce can do in one transaction. Which objects may be cloned and
- * how many levels down a clone looks are an admin's choice for the org: they are read from the Deep
- * Clone Settings (custom setting), see DeepClonePlan.loadSettings, and are not inputs of this action.
+ * The limits are an admin's choice for the org and not inputs of this action: how many levels down a
+ * clone looks, how many records and related lists it may copy, and from
+ * how many records it runs in the background. They are read from the Deep Clone Settings (custom
+ * setting), see DeepClonePlan.loadSettings. There are no defaults: a value that is not set refuses the plan.
  */
 public with sharing class DeepClonePreview {
 
@@ -43,15 +43,6 @@ public with sharing class DeepClonePreview {
 
         @InvocableVariable(label='Accept Automation' description='Optional. Comma-separated child relationship paths that are copied although automation in this org already makes records in them when their parent is saved. Without it, a run stops when it finds such records, because the list would be doubled.')
         public String acceptAutomation;
-
-        @InvocableVariable(required=true label='Max Records' description='The most records one clone may create.')
-        public Decimal maxRecords;
-
-        @InvocableVariable(label='Background Above' description='A clone with more records than this runs in the background, in parts. Empty: everything runs in one go.')
-        public Decimal backgroundAbove;
-
-        @InvocableVariable(label='Max Lists' description='The most related lists one clone may copy. Every level of a list that is copied at all levels counts as one. Empty: only the Salesforce limits hold.')
-        public Decimal maxLists;
     }
 
     public class Response {
@@ -83,12 +74,15 @@ public with sharing class DeepClonePreview {
         resp.jobNumber = '';
         resp.recordCount = 0;
 
-        if (q.copies != null && (q.copies < 1 || q.copies > q.maxRecords || q.copies != q.copies.round(System.RoundingMode.DOWN))) {
-            resp.summary = 'This plan cannot be used. Nothing was saved.\n- copies must be a whole number from 1 to ' + q.maxRecords + '.';
+        DeepClonePlan.Request p = new DeepClonePlan.Request();
+        DeepClonePlan.loadSettings(p);
+        // Without a record limit the plan is refused further down, with the place to set it.
+        Integer most = p.maxRecords == null || p.maxRecords < 1 ? null : p.maxRecords;
+        if (q.copies != null && (q.copies < 1 || (most != null && q.copies > most) || q.copies != q.copies.round(System.RoundingMode.DOWN))) {
+            resp.summary = 'This plan cannot be used. Nothing was saved.\n- copies must be a whole number from 1' + (most == null ? '.' : ' to ' + most + '.');
             return resp;
         }
 
-        DeepClonePlan.Request p = new DeepClonePlan.Request();
         p.sourceRecord = q.sourceRecord;
         p.includeChildren = q.includeChildren;
         p.excludeChildren = q.excludeChildren;
@@ -97,11 +91,6 @@ public with sharing class DeepClonePreview {
         p.childFilters = q.childFilters;
         p.targetParent = q.targetParent;
         p.copies = q.copies == null ? 1 : q.copies.intValue();
-        p.maxRecords = q.maxRecords == null ? 0 : q.maxRecords.intValue();
-        p.maxRecords = Math.min(p.maxRecords, DeepCloneBackground.MAX_RECORDS);
-        DeepClonePlan.loadSettings(p);
-        p.backgroundAbove = q.backgroundAbove == null ? null : q.backgroundAbove.intValue();
-        p.maxLists = q.maxLists == null ? null : q.maxLists.intValue();
         p.acceptAutomation = q.acceptAutomation;
         // The template the request names, or else the default an admin set for the object. "none": no template.
         String named = q.template == null ? '' : q.template.trim();

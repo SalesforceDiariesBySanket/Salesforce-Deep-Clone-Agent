@@ -13,7 +13,7 @@ private class DeepCloneBackgroundTest {
         DeepClonePreview.Request q = DeepCloneTestData.request([SELECT Id FROM Account WHERE Name = 'Clone Source'].Id);
         q.includeChildren = 'Contacts, Cases';
         q.setFields = 'Name=Clone Copy';
-        q.backgroundAbove = 0;
+        DeepCloneTestData.backgroundAbove(0);
         return q;
     }
 
@@ -181,7 +181,7 @@ private class DeepCloneBackgroundTest {
     @isTest
     static void shouldRunInTheBackground_WhenTheUserChoseIt() {
         DeepClonePreview.Request q = plan();
-        q.backgroundAbove = 500;
+        DeepCloneTestData.backgroundAbove(500);
         DeepClonePreview.Response p = DeepCloneTestData.preview(q);
         DeepCloneRun.Request run = new DeepCloneRun.Request();
         run.jobNumber = p.jobNumber;
@@ -296,7 +296,7 @@ private class DeepCloneBackgroundTest {
         Case source = [SELECT Id FROM Case WHERE Subject = 'Parent case'];
         update new Case(Id = source.Id, ContactId = [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id);
         DeepClonePreview.Request q = DeepCloneTestData.request(source.Id);
-        q.backgroundAbove = 0;
+        DeepCloneTestData.backgroundAbove(0);
         start(q);
         Clone_Job__c done = runToTheEnd(200);
         Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
@@ -311,7 +311,7 @@ private class DeepCloneBackgroundTest {
         DeepCloneTestData.levels(8);
         q.includeChildren = 'Cases*';
         q.setFields = 'Case.SuppliedName=copy';
-        q.backgroundAbove = 0;
+        DeepCloneTestData.backgroundAbove(0);
         start(q);
         Clone_Job__c done = runToTheEnd(1);
         Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
@@ -331,7 +331,7 @@ private class DeepCloneBackgroundTest {
         // A deal that names its first contact gets a contact role from Salesforce itself when it is saved.
         DeepClonePreview.Request q = DeepCloneTestData.request(deal.Id);
         q.setFields = 'Name=Deal copy; ContactId=' + [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id;
-        q.backgroundAbove = 0;
+        DeepCloneTestData.backgroundAbove(0);
         start(q);
         Assert.areEqual(1, [SELECT COUNT() FROM OpportunityContactRole WHERE Opportunity.Name = 'Deal copy'], 'The first part made the deal, and Salesforce its contact role.');
         Clone_Job__c failed = runToTheEnd(200);

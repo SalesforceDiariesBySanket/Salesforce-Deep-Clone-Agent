@@ -212,16 +212,6 @@ private class DeepCloneRunTest {
     }
 
     @isTest
-    static void shouldRefuse_WhenTheObjectLeftTheListAfterThePreview() {
-        DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
-        DeepCloneTestData.settings(3, 'Case');
-        DeepCloneRun.Response r = runAfter(p, 0);
-        assertNothingCopied(r, 'Expired');
-        Assert.isTrue(r.resultMessage.contains('An admin changed the Deep Clone settings'), r.resultMessage);
-        Assert.areEqual('Draft', [SELECT Status__c FROM Clone_Job__c WITH SYSTEM_MODE].Status__c, 'The job was not started.');
-    }
-
-    @isTest
     static void shouldRefuse_WhenTheLevelLimitChangedAfterThePreview() {
         DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
         DeepCloneTestData.levels(2);
@@ -232,7 +222,7 @@ private class DeepCloneRunTest {
     static void shouldRunTheSamePlan_WhenTheSettingsAreAsTheyWere() {
         DeepClonePreview.Response p = DeepCloneTestData.preview(plan());
         // Read again, not kept: the same values in a new record are the same settings.
-        DeepCloneTestData.settings(3, DeepCloneTestData.OBJECTS);
+        DeepCloneTestData.levels(3);
         Assert.areEqual('Done', runAfter(p, 0).status, 'Nothing changed, so the plan runs.');
     }
 

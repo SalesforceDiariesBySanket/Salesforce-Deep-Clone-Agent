@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Max_Lists__c</fullName>
+    <description>The most related lists one clone may copy. Every level of a list that is copied at all levels counts as one. Read by DeepClonePlan.loadSettings.</description>
+    <externalId>false</externalId>
+    <inlineHelpText>The most related lists one clone may copy, from 1. A larger plan is refused, with this number. Empty on a profile or user: the organization&apos;s number is used.</inlineHelpText>
+    <label>Max Lists</label>
+    <precision>3</precision>
+    <required>false</required>
+    <scale>0</scale>
+    <type>Number</type>
+    <unique>false</unique>
+</CustomField>

@@ -184,7 +184,7 @@ private class DeepCloneLevelsTest {
     static void shouldRefuse_WhenTheLevelsAreMoreListsThanAllowed() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Cases*';
-        q.maxLists = 2;
+        DeepCloneTestData.lists(2);
         DeepClonePreview.Response r = preview(q);
         Assert.isFalse(r.ok, 'Three levels are three lists: ' + r.summary);
         Assert.isTrue(r.summary.contains('covers more than 2 related lists'), r.summary);
@@ -196,7 +196,7 @@ private class DeepCloneLevelsTest {
     static void shouldAccept_WhenThePlanHasAsManyListsAsAllowed() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Cases*';
-        q.maxLists = 3;
+        DeepCloneTestData.lists(3);
         DeepClonePreview.Response r = preview(q);
         Assert.isTrue(r.ok, r.summary);
         Assert.areEqual(5, r.recordCount, 'Three levels, three lists.');

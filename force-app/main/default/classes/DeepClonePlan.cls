@@ -27,11 +27,10 @@ public with sharing class DeepClonePlan {
         public Integer copies;
         /** Admin settings, filled by loadSettings. The request cannot change them. */
         public Integer maxDepth;
-        public String allowedObjects;
         public Integer maxRecords;
         /** A plan with more records than this is copied in the background, in parts. */
         public Integer backgroundAbove;
-        /** The most related lists one clone may copy. Empty: only the Salesforce limits hold. */
+        /** The most related lists one clone may copy. */
         public Integer maxLists;
         /** Admin rules, filled by loadRules. The request cannot lift them. */
         public String neverCopyObjects;
@@ -400,16 +399,23 @@ public with sharing class DeepClonePlan {
         }
         ObjInfo rootInfo = info(r.sourceId.getSObjectType());
         r.rootObject = rootInfo.name;
-        if (!isAllowed(req.allowedObjects, r.rootObject)) {
-            r.errors.add(String.isBlank(req.allowedObjects) ?
-                'No object may be deep cloned yet: the list of objects that may be cloned is empty. An admin fills it in ' + SETTINGS_PLACE + '.' :
-                r.rootObject + ' is not on the list of objects that may be deep cloned (' + req.allowedObjects + '). An admin adds objects to that list in ' + SETTINGS_PLACE + '.');
+        if (isNever(r.rootObject)) {
+            r.errors.add(r.rootObject + ' records cannot be deep cloned: Salesforce keeps them itself.');
             return r;
         }
         if (maxDepth < 1) {
             r.errors.add('How many levels one clone may copy is not set. An admin sets the number in ' + SETTINGS_PLACE + '.');
-            return r;
         }
+        if (maxRecords < 1) {
+            r.errors.add('How many records one clone may create is not set. An admin sets the number in ' + SETTINGS_PLACE + '.');
+        }
+        if (req.maxLists == null || req.maxLists < 1) {
+            r.errors.add('How many related lists one clone may copy is not set. An admin sets the number in ' + SETTINGS_PLACE + '.');
+        }
+        if (req.backgroundAbove == null || req.backgroundAbove < 0) {
+            r.errors.add('From how many records a clone runs in the background is not set. An admin sets the number in ' + SETTINGS_PLACE + '.');
+        }
+        if (!r.errors.isEmpty()) { return r; }
         Set<String> neverObjects = parseList(req.neverCopyObjects);
         for (String o : neverObjects) {
             if (!objectExists(o)) { r.warnings.add('A clone rule names the object "' + o + '", which does not exist in this org.'); }
@@ -743,13 +749,14 @@ public with sharing class DeepClonePlan {
         if (tooMany) {
             r.errors.add('This plan covers more than ' + req.maxLists + ' related lists, the limit for one clone' +
                 (deep.isEmpty() ? '' : ' (every level of a list that is copied at all levels counts as one)') +
-                '. Leave some out with excludeChildren, clone in two steps with targetParent, or ask an admin to raise the limit.');
+                '. Leave some out with excludeChildren, or clone in two steps with targetParent. An admin can raise the limit in ' + SETTINGS_PLACE + '.');
         }
 
         if (overCap) {
             r.errors.add('This tree is larger than the limit of ' + maxRecords + ' records for one clone' +
                 (r.copies > 1 ? ' (' + r.copies + ' copies)' : '') +
-                '. Narrow it with excludeChildren or childFilters, or ask an admin to raise the limit.');
+                '. Narrow it with excludeChildren or childFilters. ' + (maxRecords >= DeepCloneBackground.MAX_RECORDS ?
+                    'That is the most one clone can copy.' : 'An admin can raise the limit in ' + SETTINGS_PLACE + '.'));
         }
 
         // ---- every name the plan used must exist --------------------------------------------
@@ -1665,15 +1672,26 @@ public with sharing class DeepClonePlan {
     @TestVisible private static Deep_Clone_Settings__c settingsForTest;
 
     /**
-     * Reads which objects may be cloned and how many levels down one clone looks, from the Deep Clone
-     * Settings (hierarchy custom setting): the organization's values, or those an admin gave the user's
-     * profile or the user. A field left empty there falls back to the level above. No defaults here:
-     * where nothing is set, nothing may be cloned, and the plan says where to set it.
+     * Reads the limits of a clone from the Deep Clone Settings (hierarchy custom setting): how many
+     * levels down one clone looks, how many records and related lists it may copy, and from how many
+     * records it runs in the background. There is no list of objects: a user can clone what they can read
+     * and create, unless a Clone Rule names the object. The organization's values, or those an
+     * admin gave the user's profile or the user. A field left empty there falls back to the level above.
+     * No defaults here: where a value is not set, nothing may be cloned, and the plan says where to set it.
+     * The record limit cannot go above what the background copy can do.
      */
     public static void loadSettings(Request p) {
         Deep_Clone_Settings__c s = settingsForTest != null ? settingsForTest : Deep_Clone_Settings__c.getInstance();
-        p.allowedObjects = s == null || String.isBlank(s.Allowed_Objects__c) ? null : s.Allowed_Objects__c.trim();
-        p.maxDepth = s == null || s.Max_Levels__c == null ? null : s.Max_Levels__c.intValue();
+        if (s == null) { s = new Deep_Clone_Settings__c(); }
+        p.maxDepth = s.Max_Levels__c?.intValue();
+        p.maxRecords = s.Max_Records__c == null ? null : Math.min(s.Max_Records__c.intValue(), DeepCloneBackground.MAX_RECORDS);
+        p.maxLists = s.Max_Lists__c?.intValue();
+        p.backgroundAbove = s.Background_Above__c?.intValue();
+    }
+
+    /** The settings a plan was made under, as one text: the run compares it with the settings of now. */
+    public static String settingsKey(Request p) {
+        return p.maxDepth + '|' + p.maxRecords + '|' + p.maxLists + '|' + p.backgroundAbove;
     }
 
     /** Tests set their own rules, so an org's real rules do not change the result. */
@@ -2233,14 +2251,6 @@ public with sharing class DeepClonePlan {
             }
         }
         return null;
-    }
-
-    private static Boolean isAllowed(String allowedObjects, String objectName) {
-        if (String.isBlank(allowedObjects)) { return false; }
-        for (String a : allowedObjects.split(',')) {
-            if (a.trim() == '*' || a.trim().equalsIgnoreCase(objectName)) { return true; }
-        }
-        return false;
     }
 
     /** "A, B; C" -> lower-case set. The words default and none mean "nothing extra". */

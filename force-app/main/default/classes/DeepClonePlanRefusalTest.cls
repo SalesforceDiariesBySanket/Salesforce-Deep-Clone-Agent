@@ -48,8 +48,8 @@ private class DeepClonePlanRefusalTest {
     static void shouldRefuse_WhenThePlanHasMoreListsThanAllowed() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Contacts, Opportunities, Cases';
-        q.maxLists = 2;
-        assertRefused(q, 'This plan covers more than 2 related lists, the limit for one clone. Leave some out');
+        DeepCloneTestData.lists(2);
+        assertRefused(q, 'This plan covers more than 2 related lists, the limit for one clone. Leave some out with excludeChildren, or clone in two steps with targetParent. An admin can raise the limit in Setup, under Custom Settings, Deep Clone Settings.');
     }
 
     @isTest
@@ -86,13 +86,6 @@ private class DeepClonePlanRefusalTest {
     }
 
     @isTest
-    static void shouldRefuse_WhenObjectIsNotAllowed() {
-        DeepClonePreview.Request q = plan();
-        DeepCloneTestData.settings(3, 'Case');
-        assertRefused(q, 'Account is not on the list of objects that may be deep cloned (Case). An admin adds objects to that list in Setup, under Custom Settings, Deep Clone Settings.');
-    }
-
-    @isTest
     static void shouldRefuse_WhenRecordWasDeleted() {
         assertRefused(DeepCloneTestData.request(deletedAccount()), 'was not found');
     }
@@ -101,7 +94,7 @@ private class DeepClonePlanRefusalTest {
     static void shouldRefuse_WhenThereAreTooManyRecords() {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'Contacts';
-        q.maxRecords = 2;
+        DeepCloneTestData.records(2);
         assertRefused(q, 'larger than the limit of 2 records');
     }
 
