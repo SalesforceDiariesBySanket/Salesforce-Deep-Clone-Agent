@@ -17,7 +17,7 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(required=true label='Source Record' description='Id (15 or 18 characters) or Lightning URL of the record to clone.')
         public String sourceRecord;
 
-        @InvocableVariable(label='Include Children' description='Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. A star after a name (Cases*) copies that list at all levels: the same list again below each of its records. Empty copies only the defaults.')
+        @InvocableVariable(label='Include Children' description='Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies everything below the record: every related list that holds records, at every level. A star after a name (Cases*) copies that one list at all levels: the same list again below each of its records. Empty copies only the defaults.')
         public String includeChildren;
 
         @InvocableVariable(label='Exclude Children' description='Comma-separated child relationship paths to leave out. The word all leaves out every default, so only the paths in Include Children are copied.')
@@ -26,7 +26,7 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(label='Clear Fields' description='Comma-separated fields not to copy. A field name alone means the record itself; Object.Field means every copied record of that object.')
         public String clearFields;
 
-        @InvocableVariable(label='Set Fields' description='Semicolon-separated name=value pairs. A field name alone changes the record itself, for example Name={value} (Copy). Object.Field changes every copied record of that object. {value} stands for the source value. On date fields +30d or -7d moves the source date, and today is allowed. null empties a field.')
+        @InvocableVariable(label='Set Fields' description='Semicolon-separated name=value pairs. Name={value} (Copy) changes only the root. Object.Field changes each copy of that type. {value} is its source value. Use allDates=+1y to shift every eligible date and date/time without guessing fields. Use d for days, m for months, y for years, with + or -. Named dates accept offsets or today. null empties a field.')
         public String setFields;
 
         @InvocableVariable(label='Child Filters' description='Semicolon-separated path=condition pairs that limit which child records are copied, for example: Cases=IsClosed = false. The condition is a SOQL WHERE condition on the child object. A list named here is copied, also when Include Children does not name it.')
@@ -134,7 +134,8 @@ public with sharing class DeepClonePreview {
         resp.ok = true;
         resp.jobNumber = job.Name;
         resp.recordCount = r.total * r.copies;
-        resp.summary = 'Clone job ' + job.Name + ' (draft, nothing copied yet)\n' + summary +
+        // One first line: the job, how much is copied, and how much is not and why.
+        resp.summary = 'Clone job ' + job.Name + ' (draft, nothing copied yet). ' + summary +
             '\n\nTo copy: the user confirms, then run clone job ' + job.Name + '.' +
             (String.isBlank(p.template) ? DeepCloneTemplate.namesFor(r.rootObject) : '') + stoppedJobs();
         return resp;

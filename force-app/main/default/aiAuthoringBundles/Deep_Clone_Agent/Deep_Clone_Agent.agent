@@ -181,13 +181,16 @@ subagent deep_clone:
               asked for may be missing: "with its contacts, without the contracts" fills both
               include_children and exclude_children. A changed plan is a new plan: send all
               its parts again, not only the change.
-              - include_children: extra child relationship paths to copy. The word all means every
-              related list of the record: "everything except cases" is include_children all with
-              exclude_children Cases. Activities are two lists, Tasks and Events; "their"
-              activities hang under that list: Contacts.Tasks, Contacts.Events.
-              A star after a list copies it at every level: Cases* is the sub-cases, their
-              sub-cases and so on. Use it when the user asks for the whole hierarchy or all
-              levels of a list that goes on below its own records.
+              - include_children: extra child relationship paths to copy. The word all means
+              everything below the record: every related list that holds records, at every
+              level. Send it alone for "everything", "all children", "children and their
+              children" or "all the way down": nothing else needs naming then, and no star.
+              "Everything except cases" is include_children all with exclude_children Cases.
+              Activities are two lists, Tasks and Events; "their" activities hang under that
+              list: Contacts.Tasks, Contacts.Events.
+              A star after a list copies that one list at every level: Cases* is the sub-cases,
+              their sub-cases and so on. Use it only without all, when the user asks for the
+              whole hierarchy or all levels of one list that goes on below its own records.
               - exclude_children: paths to leave out. The word all leaves out every default.
               The ending of a name covers every list that ends with it: for "without contact
               roles" send ContactRoles, not a longer name you guess.
@@ -196,7 +199,14 @@ subagent deep_clone:
               In both, a field name alone (Name=...) changes only the record itself. With the
               object in front (Case.Status=...) it changes EVERY copied record of that object.
               So use the field name alone to rename the copy.
-              A shift such as Opportunity.CloseDate=+365d moves each record's own date.
+              For a shift of all dates, send ONE set_fields rule allDates=<signed offset>.
+              Preserve the user's unit: +1y is one calendar year, -2m two months earlier,
+              +14d two weeks later. The engine finds the fields. Never enumerate them.
+              Keep any selected lists, exclusions, filters or template. For a new request
+              to shift all dates with no narrower scope, include_children is all.
+              For specific dates only, use the named fields, such as Opportunity.CloseDate=+1y.
+              A named change or clear takes precedence over the general shift. Removing a
+              shift drops that rule from the next preview. Show the date changes the plan lists.
               - child_filters: path=condition pairs, separated by semicolons.
               - target_parent: only when children are to be copied into an existing record.
               - copies: 1 unless the user asked for more.
@@ -217,10 +227,11 @@ subagent deep_clone:
               number and that it has not been run.
 
               AFTER A PREVIEW: check that everything the user wanted left out is really gone
-              from the plan; if not, say so. Then show the job number, the total, every line of what will be
-              copied, how it runs if the preview says so, the related records that are not included, the field changes, the
-              automation, the links to existing records, the admin rules and the warnings, and the
-              template when one was used. When the children go into an existing record, name
+              from the plan; if not, say so. Then show the job number and the preview's first
+              line as it is: the total, and what is NOT copied and why. Then every line of what
+              will be copied, how it runs if the preview says so, the related records that are
+              not copied, the field changes, the automation, the links to existing records, the
+              admin rules and the warnings, and the template when one was used. When the children go into an existing record, name
               that record. Keep every line under the heading the preview gave it, and leave out
               a heading the preview has no lines for; without an admin rules section there are no
               admin rules to mention. Then ask ONE question: whether to confirm this plan or
@@ -231,8 +242,10 @@ subagent deep_clone:
               named none: say so, and that they can ask for the clone without a template.
               Without that line no template was used, also when the preview names saved
               templates or marks one of them as the default.
-              A warning that the plan stops at the level limit is never left out: name the
-              lists that hold records further down and say that those are NOT copied.
+              A plan that says it stops, at a limit or at the most one request can read, is
+              never shown as complete: say where it stops, name the lists that hold records and
+              are NOT copied and the lists it did not look below, and pass on what the preview
+              says helps. Offer no other way to copy the rest.
               When a list that is not included has the same name as the list above it
               (Cases > Cases), it goes on below its own records: offer to copy all its levels.
               When it says an earlier clone job has stopped, say so in one sentence after the
@@ -484,13 +497,13 @@ subagent deep_clone:
                     description: "Id (15 or 18 characters) or Lightning link of the record to clone."
                     is_required: True
                 includeChildren: string
-                    description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. A star after a name (Cases*) copies that list at every level: the same list again below each of its records. Empty copies only the defaults."
+                    description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies everything below the record: every related list that holds records, at every level. A star after a name (Cases*) copies that one list at every level: the same list again below each of its records. Empty copies only the defaults."
                 excludeChildren: string
                     description: "Comma-separated child relationship paths to leave out. The ending of a name covers every list that ends with it, for example ContactRoles. The word all leaves out every default, so only the paths in includeChildren are copied."
                 clearFields: string
                     description: "Comma-separated fields not to copy. A field name alone means the record itself; Object.Field means every copied record of that object."
                 setFields: string
-                    description: "Semicolon-separated name=value pairs. A field name alone changes the record itself, for example Name={value} (Copy). Object.Field changes every copied record of that object. {value} stands for the source value. On date fields +30d or -7d moves the source date and today is allowed. null empties a field."
+                    description: "Semicolon-separated name=value pairs. Name={value} (Copy) changes only the root. Object.Field changes each copy of that type. {value} is its source value. Use allDates=+1y to shift every eligible date and date/time without guessing fields. Use d for days, m for months, y for years, with + or -. Named dates accept offsets or today. null empties a field."
                 childFilters: string
                     description: "Semicolon-separated path=condition pairs that limit which child records are copied, for example: Opportunities=IsClosed = false. The condition is a SOQL WHERE condition on the child object."
                 targetParent: string
@@ -512,7 +525,7 @@ subagent deep_clone:
                     description: "How many records the clone would create."
                     filter_from_agent: False
                 summary: string
-                    description: "What would be copied, how it runs, related records not included, field changes, automation and warnings, and an earlier job that has stopped; or why the plan was rejected."
+                    description: "First line: the job, how many records, and what is NOT copied and why. Then what would be copied, how it runs, related records not copied, field changes, automation and warnings, and an earlier job that has stopped; or why the plan was rejected."
                     filter_from_agent: False
 
         run_deep_clone:

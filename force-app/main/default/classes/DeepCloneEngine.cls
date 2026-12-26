@@ -108,7 +108,7 @@ public with sharing class DeepCloneEngine {
      *   A line item accepts UnitPrice or TotalPrice, not both.
      *   An email's ValidatedFromAddress repeats FromAddress but only accepts this org's own senders.
      *   Its ActivityId would tie the copy to the original email's task: deleting the copy would then
-     *   delete that task. Without it Salesforce makes a new task for the copy when one is needed.
+     *   delete that task. Without it Salesforce makes a new task for the copy, see dropNewTasks.
      */
     private static final Map<String, Set<String>> DROP_FIELDS = new Map<String, Set<String>>{
         'emailmessage' => new Set<String>{ 'validatedfromaddress', 'activityid' },
@@ -165,6 +165,23 @@ public with sharing class DeepCloneEngine {
         if (DROP_FIELDS.containsKey(key)) { out.dropped.addAll(DROP_FIELDS.get(key)); }
         for (String f : out.sets.keySet()) { out.dropped.addAll(DeepClonePlan.replacedBy(info, f)); }
         return out;
+    }
+
+    /** Only fields the copy loop would take from the source. Explicit values and clears win. */
+    public static Set<String> shiftableDates(DeepClonePlan.Resolved r, DeepClonePlan.Node n, DeepClonePlan.ObjInfo info) {
+        Rules rules = rulesFor(r, n, info);
+        Set<String> dates = new Set<String>();
+        for (String name : info.copyFields) {
+            String f = name.toLowerCase();
+            if (rules.clears.contains(f) || rules.sets.containsKey(f) || rules.dropped.contains(f)) { continue; }
+            Schema.SoapType kind = info.settable.get(f).getSoapType();
+            if (kind == Schema.SoapType.DATE || kind == Schema.SoapType.DATETIME) {
+                dates.add(f);
+                rules.dropped.addAll(DeepClonePlan.dateAliases(info, f));
+            }
+        }
+        dates.removeAll(rules.dropped);
+        return dates;
     }
 
     private static Map<Id, SObject> readByIds(String objectName, Set<String> fields, List<Unit> units, String filter) {
@@ -233,6 +250,10 @@ public with sharing class DeepCloneEngine {
         Set<String> clears = rules.clears;
         Map<String, String> sets = rules.sets;
         Set<String> dropped = rules.dropped;
+        Set<String> dates = r.shiftFields.get(n.depth == 0 ? DeepClonePlan.ROOT : key);
+        if (dates != null) {
+            for (String f : dates) { dropped.addAll(DeepClonePlan.dateAliases(info, f)); }
+        }
         Boolean personAccounts = key == 'account' && info.hasPersonAccounts;
         Boolean draftOnly = DeepClonePlan.startsAsDraft(n.objectName) && !sets.containsKey('status') && !clears.contains('status');
 
@@ -244,6 +265,8 @@ public with sharing class DeepCloneEngine {
         if (draftOnly) { selectFields.add('StatusCode'); }
         Boolean checkEdits = ctx.startedAt != null && DeepClonePlan.hasStamp(info);
         if (checkEdits) { selectFields.add('LastModifiedDate'); }
+        // An email is read with its task, so that its copy ends up with a task only when it has one.
+        Boolean emails = key == 'emailmessage' && info.copyFields.contains('ActivityId');
         // Read with the filter of the plan: a record that no longer fits it is not copied, it stops the clone.
         Map<Id, SObject> rows = readByIds(n.objectName, selectFields, units, n.filter);
         if (info.settable.containsKey('ownerid')) { findInactiveOwners(rows.values()); }
@@ -304,7 +327,7 @@ public with sharing class DeepCloneEngine {
                     c.put(f, ref);
                     continue;
                 }
-                c.put(f, v);
+                c.put(f, dates != null && dates.contains(lf) ? r.dateShift.move(v) : v);
             }
             for (String lf : sets.keySet()) {
                 Schema.DescribeFieldResult fd = info.settable.get(lf);
@@ -332,12 +355,27 @@ public with sharing class DeepCloneEngine {
             res.createdIds.add(fresh[i].Id);
             if (n.depth == 0) { res.rootIds.add(fresh[i].Id); }
         }
+        if (emails) { dropNewTasks(units, rows, fresh); }
         addNeverCheck(ctx, n, info, rules, units, rows);
         if (!res.counts.containsKey(n.objectName)) {
             res.counts.put(n.objectName, 0);
             res.objectOrder.add(n.objectName);
         }
         res.counts.put(n.objectName, res.counts.get(n.objectName) + fresh.size());
+    }
+
+    /**
+     * Salesforce gives every email that is saved a task of its own, also the copy of an email that has none.
+     * Where the source email has a task, the plan leaves that task out and this new one stands for it
+     * (DeepClonePlan.dropTasksOfEmails). Where the source email has none, the new task is deleted again, so
+     * that the copy has the tasks of its source and no more. The email stays, as the source's email did.
+     */
+    private static void dropNewTasks(List<Unit> units, Map<Id, SObject> rows, List<SObject> fresh) {
+        Set<Id> bare = new Set<Id>();
+        for (Integer i = 0; i < units.size(); i++) {
+            if (rows.get(units[i].sourceId).get('ActivityId') == null) { bare.add(fresh[i].Id); }
+        }
+        if (!bare.isEmpty()) { new Counter().deleteTasksOf(bare); }
     }
 
     /**
@@ -633,6 +671,12 @@ public with sharing class DeepCloneEngine {
             Set<Id> out = new Set<Id>();
             for (EmailMessage m : [SELECT ActivityId FROM EmailMessage WHERE Id IN :emails AND ActivityId != null WITH SYSTEM_MODE]) { out.add(m.ActivityId); }
             return out;
+        }
+
+        /** The tasks Salesforce made for these emails are its own records: that they leave does not depend on the user's rights. */
+        private void deleteTasksOf(Set<Id> emails) {
+            List<Id> tasks = new List<Id>(tasksOf(emails));
+            if (!tasks.isEmpty()) { Database.delete(tasks, true, AccessLevel.SYSTEM_MODE); }
         }
     }
 

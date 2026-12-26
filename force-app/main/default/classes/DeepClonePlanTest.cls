@@ -95,7 +95,7 @@ private class DeepClonePlanTest {
 
     @isTest
     static void shouldSayWhatWasNotChecked_WhenEverythingCannotBeLookedAt() {
-        DeepClonePlan.everythingBudget = -1;   // no room to look at any list
+        DeepClonePlan.walkBudget = -1;   // no room to look at any list
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'all';
         DeepClonePreview.Response r = preview(q);

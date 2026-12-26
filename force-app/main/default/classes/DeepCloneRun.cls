@@ -232,6 +232,10 @@ public with sharing class DeepCloneRun {
     public static String resultText(String jobName, DeepClonePlan.Resolved r, DeepCloneEngine.Result res) {
         List<String> out = new List<String>();
         out.add('Clone job ' + jobName + ' is done. ' + res.createdIds.size() + ' records were created.');
+        // A plan of everything that stopped early: the copy is a part, and its result says so as its plan did.
+        if (r.request != null && r.request.stopped != null) {
+            out.add('This is NOT everything below the record: ' + r.request.stopped + '. The plan of this job names them.');
+        }
         if (r.targetParentId != null) {
             out.add('The children were copied into the existing ' + r.rootObject + ' record with Id ' + r.targetParentId +
                 '. That record is NOT new: it was there before, and it must not be deleted to undo this clone.');

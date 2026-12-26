@@ -9,6 +9,13 @@
  *   - unique and external ID fields are not copied;
  *   - system objects (feeds, history, shares) are never copied.
  *
+ * "all" in includeChildren asks for everything below the record: every related list that holds
+ * records, at every level, as far as the admin's limits and one request reach. Where the plan stops
+ * short of that, its first line says so.
+ *
+ * The tree is read level by level, 20 lists in one query (readLists), so a plan costs about one
+ * query for every 20 lists a level's object has, whether the lists are copied or only looked at.
+ *
  * Reads run in user mode, so a user can only clone what they can see.
  */
 public with sharing class DeepClonePlan {
@@ -23,6 +30,8 @@ public with sharing class DeepClonePlan {
         public String excludeChildren;
         public String clearFields;
         public String setFields;
+        /** A saved job pins the eligible fields. Templates retain only the relative instruction. */
+        public String dateFieldSignature;
         public String childFilters;
         public Integer copies;
         /** Admin settings, filled by loadSettings. The request cannot change them. */
@@ -41,8 +50,15 @@ public with sharing class DeepClonePlan {
         public String template;
         /** Field rules (lower case) that came from the template and not from the request itself. */
         public Set<String> templateRules;
-        /** includeChildren as it was asked, before "all" became the lists of this one record. */
+        /** includeChildren as it was asked, before "all" became the lists this one record has. */
         public String includeAsked;
+        /**
+         * Set by the preview of a plan that asked for everything: includeChildren then names every list
+         * the user saw in the plan, and the run copies those and no other.
+         */
+        public Boolean exactLists;
+        /** Set by the preview of a plan that asked for everything and stopped early: where it stopped. The result of the run repeats it. */
+        public String stopped;
         /** Lists that are copied although automation already makes records in them, see DeepCloneEngine. */
         public String acceptAutomation;
         /** True when the template is the default an admin set for the object, and the request named none. */
@@ -83,10 +99,33 @@ public with sharing class DeepClonePlan {
         public Map<Id, Id> parentOf = new Map<Id, Id>();
         /** record Id and time of its last change, so a run notices edits made after the preview */
         public List<String> stamps = new List<String>();
-        /** lists the plan would copy by default, but that look empty or are closed to this user */
-        public Map<Node, List<Schema.ChildRelationship>> unseen = new Map<Node, List<Schema.ChildRelationship>>();
-        /** the request asked for every related list of the record */
+        /** path of a level -> its lists the plan would copy, but that look empty or are closed to this user */
+        public Map<String, List<Schema.ChildRelationship>> unseen = new Map<String, List<Schema.ChildRelationship>>();
+        /** the request asked for everything below the record: every related list that holds records, at every level */
         public Boolean everything = false;
+        /** everything was asked for, and a limit ended the walk before the end of the tree: which limit, and what helps */
+        public String stoppedBy;
+        public String stopAdvice;
+        /** then: the lists that hold records and are not copied, and the lists of the plan it did not look below, or not at everything */
+        public List<String> notReached = new List<String>();
+        public List<String> notLookedBelow = new List<String>();
+        /** lists that could not be checked for records */
+        public List<String> unchecked = new List<String>();
+        /** lists with records this user cannot see, or may not copy; and how many lists could not be checked for that */
+        public List<String> hidden = new List<String>();
+        public Integer unseenUnchecked = 0;
+        /** checks a wide plan left no room for */
+        public List<String> notChecked = new List<String>();
+        /** child path (lower case) -> how many of its tasks are left to the copied emails they belong to */
+        public Map<String, Integer> emailTasks = new Map<String, Integer>();
+        /** child path (lower case) -> how many records of the list its condition leaves out */
+        public Map<String, Integer> filteredOut = new Map<String, Integer>();
+        /** names the request wanted left out that are no list of this plan: nothing was left out for them */
+        public List<String> unplaced = new List<String>();
+        /** lists that lead to records the plan already copies on another path, as the plan mentions them */
+        public List<String> alsoReached = new List<String>();
+        /** the objects whose lists the plan wanted and could copy, whether or not it found records in them */
+        public Set<String> lookedFor = new Set<String>();
         /** lists (lower case) asked for at all levels: the same list again below each of its records */
         public Set<String> deepPaths = new Set<String>();
         /** child path -> the list it is a level of or hangs under, see canonical. Only for a plan with such lists. */
@@ -110,12 +149,15 @@ public with sharing class DeepClonePlan {
         public Map<String, Integer> takenCount = new Map<String, Integer>();
         /** too large for one transaction: copied in parts by DeepCloneBackground */
         public Boolean background = false;
-        /** queries the walk itself used, to judge whether the run fits the platform limits */
+        /** queries a run of this plan needs to read the tree again, to judge whether the run fits the platform limits */
         public Integer walkQueries = 0;
         /** object name (lower case), or ROOT for the record itself -> field names (lower case) not to copy */
         public Map<String, Set<String>> clearByObject = new Map<String, Set<String>>();
         /** object name (lower case), or ROOT -> field name (lower case) -> raw value */
         public Map<String, Map<String, String>> setByObject = new Map<String, Map<String, String>>();
+        public DateShift dateShift;
+        /** The root may have different explicit overrides from children of the same type. */
+        public Map<String, Set<String>> shiftFields = new Map<String, Set<String>>();
     }
 
     /** What can be copied on one object, for the running user. */
@@ -134,6 +176,8 @@ public with sharing class DeepClonePlan {
 
     /** Key for field rules written without an object: they apply to the record itself only. */
     public static final String ROOT = '@root';
+    private static final String ALL_DATES = 'alldates';
+    private static final Pattern OFFSET = Pattern.compile('[+-]\\d+[dmy]');
 
     // ---------------------------------------------------------------------------------------
     // Schema facts
@@ -157,8 +201,21 @@ public with sharing class DeepClonePlan {
         'combinedattachment', 'attachedcontentdocument', 'attachedcontentnote', 'noteandattachment',
         'contentversion', 'feedcomment', 'feeditem', 'contentdocument', 'recordalert',
         'networkuserhistoryrecent', 'aiinsightvalue', 'airecordinsight', 'outgoingemail',
-        'outgoingemailrelation', 'flowinterviewlog', 'flowexecutioneventmetric'
+        'outgoingemailrelation', 'flowinterviewlog', 'flowexecutioneventmetric',
+        // People who log in. A contact's portal user is no part of a copy of that contact.
+        'user'
     };
+
+    /**
+     * One request may run 100 queries. The walk through the tree stops at the first number and the
+     * checks around it at the second; what is left saves the job and reads the automation.
+     */
+    @TestVisible private static Integer walkBudget = 85;
+    private static final Integer CHECK_BUDGET = 88;
+    /** The most records of one list that one parent returns in a query for many lists. A longer list is read on its own. */
+    private static final Integer MOST_PER_PARENT = 200;
+    /** Of the 50,000 rows one request may read, what the walk leaves for the copy itself. */
+    private static final Integer ROW_MARGIN = 10000;
 
     /** Copied only when the plan asks for them, even where the schema says "cannot exist alone". */
     private static final Set<String> OPT_IN_OBJECTS = new Set<String>{
@@ -314,7 +371,15 @@ public with sharing class DeepClonePlan {
     }
 
     public static Boolean hasStamp(ObjInfo i) {
-        return i.d.fields.getMap().containsKey('lastmodifieddate');
+        return hasStamp(i.token);
+    }
+
+    private static Map<Schema.SObjectType, Boolean> stamped = new Map<Schema.SObjectType, Boolean>();
+
+    /** Asked for every list of every level, so the answer for an object is kept. */
+    private static Boolean hasStamp(Schema.SObjectType token) {
+        if (!stamped.containsKey(token)) { stamped.put(token, token.getDescribe().fields.getMap().containsKey('lastmodifieddate')); }
+        return stamped.get(token);
     }
 
     private static void stamp(Resolved r, ObjInfo i, SObject row) {
@@ -467,9 +532,13 @@ public with sharing class DeepClonePlan {
         // ---- the plan's lists ---------------------------------------------------------------
         Set<String> include = parseList(req.includeChildren);
         Set<String> exclude = parseList(req.excludeChildren);
-        Boolean noDefaults = exclude.contains('all') || exclude.contains('*');
+        Boolean noDefaults = exclude.contains('all') || exclude.contains('*') || req.exactLists == true;
         exclude.remove('all');
         exclude.remove('*');
+        // A name that carries a condition (Cases[Status='Closed']) is no list. Left in, the plan would be
+        // made without what the request asked for. So it is refused, with the place where a condition goes.
+        refuseConditions(r, 'includeChildren', include);
+        refuseConditions(r, 'excludeChildren', exclude);
         Map<String, String> filters = parsePairs(req.childFilters, 'childFilters', r.errors);
         // A star after a name asks for that list at all levels: the same list again below each of its records.
         Set<String> deep = r.deepPaths;
@@ -480,6 +549,8 @@ public with sharing class DeepClonePlan {
             include.addAll(starred(p));
             deep.addAll(starred(p));
         }
+        // The run of a plan that asked for everything: the lists the preview named, and no other.
+        Set<String> only = req.exactLists == true ? new Set<String>(include) : null;
         for (String p : new List<String>(exclude)) {
             if (p.contains('*')) { exclude.remove(p); exclude.add(unstar(p)); }
         }
@@ -506,7 +577,6 @@ public with sharing class DeepClonePlan {
         Set<String> usedPaths = new Set<String>();
         Set<String> wantedPaths = new Set<String>();
         Set<String> rootRels = new Set<String>();
-        Map<Node, List<Schema.ChildRelationship>> leftOut = new Map<Node, List<Schema.ChildRelationship>>();
         // Leaving out one path leaves out that kind of record: the same contact roles hang under the
         // contacts and under the opportunities, and must not come back through the other path.
         Set<String> unwantedObjects = new Set<String>();
@@ -520,22 +590,21 @@ public with sharing class DeepClonePlan {
         for (String p : exclude) {
             if (!p.contains('.') && p.length() > 4 && !hasRelationship(rootInfo, p)) { endings.put(ending(p), p); }
         }
-        Integer queriesBefore = Limits.getQueries();
-        Boolean tooWide = false;
-        if (include.contains('all') || include.contains('*')) {
-            r.everything = true;
-            include.remove('all');
-            include.remove('*');
-            List<String> unchecked = new List<String>();
-            include.addAll(listsWithRecords(r, rootInfo, exclude, endings.keySet(), unwantedObjects, neverObjects, unchecked));
-            if (!unchecked.isEmpty()) {
-                // Every name: a list that is not named here cannot be asked for.
-                r.warnings.add('Everything was asked for, but these related lists could not be checked for records and are NOT included: ' +
-                    String.join(unchecked, ', ') + '. To copy one of them, name it in includeChildren.');
-            }
-            // The saved plan names the lists, so the run copies what the user has seen.
-            if (req.includeAsked == null) { req.includeAsked = req.includeChildren; }
-            req.includeChildren = joinPaths(include, deep);
+        // Everything below the record: at every level, every list that holds records and may be copied.
+        r.everything = include.contains('all') || include.contains('*');
+        include.remove('all');
+        include.remove('*');
+        if (r.everything && noDefaults) {
+            r.errors.add('includeChildren asks for everything and excludeChildren leaves out everything. Keep "all" in one of them.');
+        }
+        // With everything asked for, a condition on a list holds for every list that leads to that kind of
+        // record and has no condition of its own: the same case hangs under the account and under its
+        // contact, and must not come back through the other list. The run of such a plan has its lists by
+        // name, and reads them the same way.
+        Map<String, List<String>> kindFilters = (r.everything || req.exactLists == true) && !filters.isEmpty() ?
+            new Map<String, List<String>>() : null;
+        if (kindFilters != null) {
+            for (String p : filters.keySet()) { addKindFilter(kindFilters, objectAt(rootInfo.token, p), filters.get(p)); }
         }
 
         // ---- walk the tree, level by level --------------------------------------------------
@@ -546,31 +615,34 @@ public with sharing class DeepClonePlan {
         r.allSourceIds.add(r.sourceId);
         r.total = r.targetParentId == null ? 1 : 0;
         Boolean overCap = r.total * r.copies > maxRecords;
+        // The walk ends early when the queries or rows of this request are used up, or at the list limit.
+        Boolean tooWide = false;
         Boolean tooMany = false;
         Set<String> derivedFilters = new Set<String>();
-        Integer belowQueries = 0;
+        // A preview also looks for what this user cannot see or may not copy. Nothing is closed to an admin.
+        Boolean lookForClosed = withAvailable && !modifiesAllData();
+        // A preview: the lists of each level that are not copied, by the path of the level.
+        Map<String, List<Look>> others = new Map<String, List<Look>>();
+        Integer directReads = 0;
+        Integer stoppedAt = 0;
 
         for (Integer n = 0; n < r.nodes.size() && !overCap && !tooWide && !tooMany; n++) {
             Node parent = r.nodes[n];
+            stoppedAt = n;
             if (parent.sourceIds.isEmpty()) { continue; }
             ObjInfo parentInfo = info(parent.objectName);
             if (parent.depth >= maxDepth) {
                 // The depth limit ends the walk here. For a preview, what the plan would have copied further
                 // down is counted, so that the plan says what it leaves out.
-                if (withAvailable) {
-                    Integer before = Limits.getQueries();
-                    lookBelow(r, parent, parentInfo, include, exclude, endings.keySet(), noDefaults, neverObjects, unwantedObjects);
-                    belowQueries += Limits.getQueries() - before;
-                }
+                if (withAvailable) { lookBelow(r, parent, parentInfo, include, exclude, endings.keySet(), noDefaults, neverObjects, unwantedObjects); }
                 continue;
             }
             List<Schema.ChildRelationship> toCopy = new List<Schema.ChildRelationship>();
-            List<Schema.ChildRelationship> defaults = new List<Schema.ChildRelationship>();
-            List<Schema.ChildRelationship> notIncluded = new List<Schema.ChildRelationship>();
+            List<Look> rest = new List<Look>();
             Set<String> askedRels = new Set<String>();
             Set<String> relSeen = new Set<String>();
 
-            // ---- sort this object's child relationships: asked for, default, or not included ----
+            // ---- sort this object's child relationships: copied, or not included ----------------
             for (Schema.ChildRelationship cr : parentInfo.d.getChildRelationships()) {
                 String rel = cr.getRelationshipName();
                 if (rel == null || cr.isDeprecatedAndHidden() || relSeen.contains(rel.toLowerCase())) { continue; }
@@ -605,34 +677,39 @@ public with sharing class DeepClonePlan {
                         derivedFilters.add(key);
                     }
                 }
+                // A list that is named alone is known as a kind of record only where the walk meets it.
+                if (kindFilters != null && filters.containsKey(key) && !derivedFilters.contains(key)) {
+                    addKindFilter(kindFilters, cr.getChildSObject(), filters.get(key));
+                }
 
                 for (String e : endings.keySet()) {
                     if (ending(bare).endsWith(e) && !include.contains(key)) { exclude.add(key); usedPaths.add(endings.get(e)); }
                 }
 
                 Schema.DescribeFieldResult fd = cr.getField().getDescribe();
-                Boolean isDefault = isDefaultChild(cr, unwantedObjects);
+                Boolean detail = isDefaultChild(cr, unwantedObjects);
+                // With everything asked for, every list comes along that the request does not leave out.
+                Boolean isDefault = r.everything ? !unwantedObjects.contains(childName) : detail;
                 Boolean asked = include.contains(key);
+                Boolean canCopy = isCopyable(cr);
                 if (neverObjects.contains(childName.toLowerCase())) {
                     knownPaths.remove(path);
                     if (asked) { usedPaths.add(key); }
-                    if (asked || (isDefault && !noDefaults && !exclude.contains(key))) {
+                    if (asked || (!r.everything && detail && !noDefaults && !exclude.contains(key))) {
                         r.blockedPaths.put(key, show(path) + ' (' + childName + '): never copied');
+                    } else if (isDefault && !noDefaults && !exclude.contains(key) && canCopy) {
+                        // Everything: an admin rule is only worth a line for a list that holds records.
+                        Look ruled = new Look(cr, false);
+                        ruled.blocked = true;
+                        rest.add(ruled);
                     }
                     continue;
                 }
-                Boolean wanted = (asked || (isDefault && !noDefaults)) && !exclude.contains(key);
+                Boolean wanted = (asked || (isDefault && !noDefaults)) && !exclude.contains(key) && (only == null || only.contains(key));
                 if (asked || exclude.contains(key)) { usedPaths.add(key); }
-                Boolean canCopy = isCopyable(cr);
 
                 if (!wanted) {
-                    if (canCopy) {
-                        notIncluded.add(cr);
-                    } else if (r.everything && parent.depth == 0 && !exclude.contains(key) && !unwantedObjects.contains(childName) &&
-                               (cd.isCustom() || cd.isSearchable())) {
-                        // Asked for "everything", but this user may not copy it. History, shares and the like are not searchable.
-                        addUnseen(r, parent, cr);
-                    }
+                    if (canCopy) { rest.add(new Look(cr, false)); }
                     continue;
                 }
                 if (!canCopy) {
@@ -640,40 +717,61 @@ public with sharing class DeepClonePlan {
                         r.errors.add(show(path) + ' (' + childName + ') cannot be copied: ' + (cd.isCreateable() && cd.isAccessible() && !fd.isCreateable() ?
                             'you are not allowed to set ' + childName + ' > ' + fd.getName() + ', which links it to its parent.' :
                             'the object cannot be created, or you do not have access to it.'));
-                    } else {
+                    } else if (lookForClosed && (!r.everything || cd.isCustom() || cd.isSearchable())) {
+                        // Wanted, but closed to this user. History, shares and the like are not searchable, and no news.
                         addUnseen(r, parent, cr);
                     }
                     continue;
                 }
                 toCopy.add(cr);
                 wantedPaths.add(key);
-                if (asked) { askedRels.add(rel); } else { defaults.add(cr); }
+                r.lookedFor.add(childName);
+                if (asked) { askedRels.add(rel); }
             }
+            if (withAvailable && !rest.isEmpty()) { others.put(parent.path, rest); }
 
-            // ---- most default relationships are empty: find the ones with records in one query ----
-            Map<String, Integer> defaultCounts = new Map<String, Integer>();
-            Set<String> unknown = new Set<String>();
-            Map<String, Object> allParents = new Map<String, Object>{ 'ids' => parent.sourceIds };
-            for (Integer i = 0; i < defaults.size(); i += 20) {
-                List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
-                for (Integer j = i; j < defaults.size() && j < i + 20; j++) { batch.add(defaults[j]); }
-                countChildren(parent.objectName, batch, allParents, 1, defaultCounts, unknown, 70);
-            }
-
-            // ---- read the Ids of what will be copied ----------------------------------------
+            // ---- one query reads up to 20 lists of this level -----------------------------------
+            Lists lists = new Lists();
+            List<Look> looks = new List<Look>();
             for (Schema.ChildRelationship cr : toCopy) {
+                String rel = cr.getRelationshipName();
+                String key = (parent.path == '' ? rel : parent.path + '.' + rel).toLowerCase();
+                List<String> ofKind = kindFilters == null ? null : kindFilters.get(cr.getChildSObject().getDescribe().getName());
+                if (ofKind != null && !filters.containsKey(key)) {
+                    filters.put(key, allOf(ofKind));
+                    derivedFilters.add(key);
+                }
+                // A list with a condition is read on its own, so that a mistake in the condition is found as one.
+                if (filters.containsKey(key)) {
+                    lists.alone.add(rel);
+                } else {
+                    looks.add(new Look(cr, true));
+                }
+            }
+            readLists(parent, looks, lists);
+            r.walkQueries += lists.queries;
+            Map<String, Object> allParents = new Map<String, Object>{ 'ids' => parent.sourceIds };
+
+            // ---- take the records of the lists that are copied ----------------------------------
+            for (Integer c = 0; c < toCopy.size(); c++) {
+                Schema.ChildRelationship cr = toCopy[c];
                 String rel = cr.getRelationshipName();
                 Boolean asked = askedRels.contains(rel);
                 String path = parent.path == '' ? rel : parent.path + '.' + rel;
                 String key = path.toLowerCase();
-                if (!asked && !defaultCounts.containsKey(rel) && !unknown.contains(rel)) {
-                    r.emptyPaths.add(key);
-                    addUnseen(r, parent, cr);
-                    continue;
-                }
-                // Room for this list and a margin: a broken limit cannot be caught, it would end the request.
-                if (Limits.getQueries() >= 85 || Limits.getQueryRows() + maxRecords > Limits.getLimitQueryRows() - 2000) { tooWide = true; break; }
                 String childName = cr.getChildSObject().getDescribe().getName();
+                Boolean alone = lists.alone.contains(rel);
+                Boolean noRoom = lists.unknown.contains(rel);
+                List<SObject> rows = alone || noRoom ? null : lists.rows.get(rel);
+                if (rows == null && !alone && !noRoom) {
+                    // Nothing here that this user can see.
+                    rows = new List<SObject>();
+                    if (!asked) {
+                        r.emptyPaths.add(key);
+                        if (lookForClosed) { addUnseen(r, parent, cr); }
+                        continue;
+                    }
+                }
 
                 ObjInfo childInfo = info(cr.getChildSObject());
                 Node child = new Node();
@@ -685,68 +783,134 @@ public with sharing class DeepClonePlan {
                 child.filter = filters.get(key);
                 if (filters.containsKey(key)) { usedPaths.add('filter:' + key); }
 
-                String q = 'SELECT Id, ' + child.parentField + (hasStamp(childInfo) ? ', LastModifiedDate' : '') + ' FROM ' + childName + ' WHERE ' + child.parentField + ' IN :ids';
-                String quirk = quirkFilter(childName, childInfo);
-                if (quirk != null) { q += ' AND ' + quirk; }
-                if (child.filter != null) { q += ' AND (' + child.filter + ')'; }
-                q += ' ORDER BY Id LIMIT ' + (maxRecords + 1);
-                List<SObject> rows;
-                try {
-                    rows = Database.queryWithBinds(q, allParents, AccessLevel.USER_MODE);
-                } catch (Exception e) {
-                    if (child.filter != null) {
-                        r.errors.add('The filter for ' + show(path) + ' is not valid: ' + e.getMessage());
-                    } else if (asked) {
-                        r.errors.add(show(path) + ' could not be read: ' + e.getMessage());
-                    } else {
-                        r.warnings.add(show(path) + ' (' + childName + ') is copied by default, but could not be read and is NOT copied: ' + e.getMessage());
+                if (rows == null) {
+                    // This list is read on its own. Room for it and a margin: a broken limit cannot be caught,
+                    // it would end the request.
+                    if (noRoom || Limits.getQueries() >= walkBudget || cpuSpent() ||
+                        Limits.getQueryRows() + maxRecords > Limits.getLimitQueryRows() - 2000) {
+                        tooWide = true;
+                        if (r.everything) { leaveRest(r, parent, toCopy, c, lists); }
+                        break;
                     }
-                    continue;
-                }
-                if (rows.size() > maxRecords) { overCap = true; }
-                Set<Id> emailTasks = childName == 'Task' ? tasksOfCopiedEmails(r, rows) : new Set<Id>();
-                Integer taken = 0;
-                for (SObject row : rows) {
-                    if (emailTasks.contains(row.Id)) { continue; }
-                    // A record reachable by two paths is copied once, on the first path.
-                    if (r.allSourceIds.contains(row.Id)) {
-                        if (taken == 0) { r.takenBy.put(key, pathOf(r, row.Id)); }
-                        taken++;
+                    String q = 'SELECT Id, ' + child.parentField + (hasStamp(childInfo) ? ', LastModifiedDate' : '') + ' FROM ' + childName + ' WHERE ' + child.parentField + ' IN :ids';
+                    String quirk = quirkFilter(childName, childInfo);
+                    if (quirk != null) { q += ' AND ' + quirk; }
+                    if (child.filter != null) { q += ' AND (' + child.filter + ')'; }
+                    q += ' ORDER BY Id LIMIT ' + (maxRecords + 1);
+                    // A run reads the lists of the plan and no others: the lists that only this walk had no subquery left for cost it nothing.
+                    if (!lists.spilled.contains(rel)) { directReads++; }
+                    try {
+                        rows = Database.queryWithBinds(q, allParents, AccessLevel.USER_MODE);
+                    } catch (Exception e) {
+                        if (child.filter != null) {
+                            r.errors.add('The filter for ' + show(path) + ' is not valid: ' + e.getMessage());
+                        } else if (asked) {
+                            r.errors.add(show(path) + ' could not be read: ' + e.getMessage());
+                        } else if (r.everything) {
+                            r.unchecked.add(show(path) + ' (' + childName + '): could not be read, ' + e.getMessage());
+                        } else {
+                            r.warnings.add(show(path) + ' (' + childName + ') is copied by default, but could not be read and is NOT copied: ' + e.getMessage());
+                        }
                         continue;
                     }
+                    if (rows.size() > maxRecords) { overCap = true; }
+                    lists.rows.put(rel, rows);
+                }
+
+                // A record that two paths lead to is copied once, on the first path.
+                List<SObject> fresh = new List<SObject>();
+                for (SObject row : rows) {
+                    if (!r.allSourceIds.contains(row.Id)) { fresh.add(row); continue; }
+                    if (!r.takenCount.containsKey(key)) { r.takenBy.put(key, pathOf(r, row.Id)); }
+                    bump(r.takenCount, key, 1);
+                }
+                if (fresh.isEmpty()) { r.emptyPaths.add(key); }
+                // A list that leads to records the plan already has is named once, below the lists of the plan.
+                String again = !r.takenCount.containsKey(key) ? null :
+                    show(path) + ' (' + r.takenCount.get(key) + ', in the plan ' + takenWhere(r, key) + ')';
+                // An empty list that was asked for by name is a line of the plan, with the reason. A further
+                // level of a list is not, and neither is a list that only holds records the plan already has.
+                if (fresh.isEmpty() && (!asked || canonical(key, deep) != key)) {
+                    if (again != null) { r.alsoReached.add(again); }
+                    continue;
+                }
+                if (req.maxLists != null && r.nodes.size() - 1 >= req.maxLists) {
+                    tooMany = true;
+                    if (r.everything) { leaveRest(r, parent, toCopy, c, lists); }
+                    break;
+                }
+                if (again != null && !fresh.isEmpty()) { r.alsoReached.add(again); }
+                for (SObject row : fresh) {
                     r.allSourceIds.add(row.Id);
                     child.sourceIds.add(row.Id);
                     r.parentOf.put(row.Id, (Id) row.get(child.parentField));
                     stamp(r, childInfo, row);
                 }
-                for (Integer g = 0; g * LINK_GROUP < child.sourceIds.size(); g++) { child.links.add(linkHash(child.sourceIds, g, r.parentOf)); }
-                if (taken > 0) { r.takenCount.put(key, taken); }
-                if (child.sourceIds.isEmpty()) { r.emptyPaths.add(key); }
-                // An empty list that was asked for by name is shown. A further level of a list is not.
-                if (child.sourceIds.isEmpty() && (!asked || canonical(key, deep) != key)) { continue; }
+                // One order, whichever way the list was read: a run must find the plan its preview made.
+                child.sourceIds.sort();
                 r.total += child.sourceIds.size();
                 r.nodes.add(child);
                 if (!deep.isEmpty()) { r.canonOf.put(path, canonical(path, deep)); }
                 if (r.total * r.copies > maxRecords) { overCap = true; }
                 if (overCap) { break; }
-                if (req.maxLists != null && r.nodes.size() - 1 > req.maxLists) { tooMany = true; break; }
             }
-            leftOut.put(parent, notIncluded);
         }
-        r.walkQueries = Limits.getQueries() - queriesBefore - belowQueries;
-        Boolean complete = !overCap && !tooWide && !tooMany;
-        if (complete) { orderByLinks(r); }
+
+        // Everything was asked for and a limit ended the walk: the plan holds what was read, and says where it stops.
+        if (r.everything && (tooWide || tooMany)) {
+            r.stoppedBy = tooMany ? 'the limit of ' + req.maxLists + ' related lists for one clone' :
+                'the most that Salesforce lets one request read';
+            // Which lists can go is the user's choice. Said so, because a model that reads this picks some itself.
+            r.stopAdvice = tooMany ? 'It copies more when the user names lists of the plan to leave out, or when an admin raises that limit in ' + SETTINGS_PLACE + '.' :
+                'One plan cannot look further than this, and a second plan cannot go on from it. It reaches further when the user names lists of the plan to leave out.';
+            for (Integer i = stoppedAt + 1; i < r.nodes.size(); i++) {
+                if (!r.nodes[i].sourceIds.isEmpty() && hasLists(r.nodes[i].objectName)) { r.notLookedBelow.add(show(r.nodes[i].path)); }
+            }
+            // The job keeps it: the copy of a part must not say done as if it were everything.
+            req.stopped = stopLine(r);
+        }
+        Boolean complete = !overCap && (r.everything || (!tooWide && !tooMany));
+        if (complete) {
+            if (r.everything) {
+                // The saved plan names the lists, so the run copies what the user has seen: these and no other.
+                // The run reads them with one query for every 20 lists of a level.
+                Set<String> paths = new Set<String>();
+                Map<String, Integer> listsUnder = new Map<String, Integer>();
+                for (Node x : r.nodes) {
+                    if (x.depth == 0) { continue; }
+                    paths.add(x.path.toLowerCase());
+                    bump(listsUnder, x.path.contains('.') ? x.path.substringBeforeLast('.') : '', 1);
+                }
+                if (req.includeAsked == null) { req.includeAsked = req.includeChildren; }
+                req.includeChildren = joinPaths(paths, deep);
+                req.exactLists = true;
+                r.walkQueries = 0;
+                for (Integer count : listsUnder.values()) { r.walkQueries += (count + 19) / 20; }
+            }
+            // A list that is read on its own is read that way again.
+            r.walkQueries += directReads;
+            if (dropTasksOfEmails(r)) { r.walkQueries++; }
+            for (Node x : r.nodes) {
+                for (Integer g = 0; x.depth > 0 && g * LINK_GROUP < x.sourceIds.size(); g++) { x.links.add(linkHash(x.sourceIds, g, r.parentOf)); }
+            }
+            orderByLinks(r);
+            // The plan has its records. What is left of the request goes to what the plan does not copy.
+            if (withAvailable) {
+                lookAtOthers(r, others);
+                countLeftOut(r);
+            }
+        }
 
         // The run repeats this walk. Then, for each level, it looks whether the list is still empty under
         // the new records and reads the level once. Keep a margin for automation, or let the background
         // give each level a transaction of its own.
         r.background = (req.backgroundAbove != null && r.total * r.copies > req.backgroundAbove) ||
             r.walkQueries + 2 * r.nodes.size() > 75;
-        if (tooWide || r.walkQueries > 75) {
+        if (tooWide && !r.everything) {
             r.errors.add('This plan covers too many related lists and records to work out in one go (Salesforce allows 100 queries and 50,000 rows in one run). Leave some out with excludeChildren, or clone in two steps with targetParent.');
         }
 
-        if (tooMany) {
+        if (tooMany && !r.everything) {
             r.errors.add('This plan covers more than ' + req.maxLists + ' related lists, the limit for one clone' +
                 (deep.isEmpty() ? '' : ' (every level of a list that is copied at all levels counts as one)') +
                 '. Leave some out with excludeChildren, or clone in two steps with targetParent. An admin can raise the limit in ' + SETTINGS_PLACE + '.');
@@ -771,6 +935,7 @@ public with sharing class DeepClonePlan {
                 if (problem.contains('Did you mean')) {
                     r.errors.add(problem);
                 } else {
+                    r.unplaced.add(show(p));
                     r.warnings.add('"' + show(p) + '" was to be left out, but nothing in this plan has that name.');
                 }
             }
@@ -778,7 +943,19 @@ public with sharing class DeepClonePlan {
             warnAboutSecondPaths(r, include, wantedPaths);
             for (String p : filters.keySet()) {
                 if (usedPaths.contains('filter:' + p) || r.emptyPaths.contains(p) || include.contains(p) || derivedFilters.contains(p)) { continue; }
-                r.errors.add('childFilters names "' + show(p) + '", which is not one of the child paths being copied.');
+                // Left out as a whole and copied in part: the request has to say which. A guess would copy
+                // what was to stay out, or leave out what was wanted.
+                r.errors.add(exclude.contains(p) ?
+                    '"' + show(p) + '" is in excludeChildren, which leaves out the whole list, and has a condition in childFilters, which ' +
+                    'copies the records of the list that meet it. It cannot be both. To copy only some of its records, take it out of ' +
+                    'excludeChildren and keep the condition. To leave out the whole list, drop the condition.' :
+                    'childFilters names "' + show(p) + '", which is not one of the child paths being copied.');
+            }
+            // A list named alone became known as a kind of record after another list of that kind was read.
+            for (Node x : r.nodes) {
+                if (kindFilters == null || x.depth == 0 || x.filter != null || !kindFilters.containsKey(x.objectName)) { continue; }
+                r.errors.add('"' + show(x.path) + '" also holds ' + x.objectName + ' records, and their condition names a list further down. ' +
+                    'Give this list the condition too: add ' + show(x.path) + '=' + allOf(kindFilters.get(x.objectName)) + ' to childFilters.');
             }
             noteLevels(r, rootInfo, maxDepth);
             markAccepted(r, rootInfo, knownPaths, rootRels);
@@ -787,15 +964,15 @@ public with sharing class DeepClonePlan {
 
         resolveFieldRules(r);
 
+        // What is NOT copied comes first. The other checks take the queries that are left, and say so when there are none.
         if (withAvailable && complete) {
+            if (lookForClosed) { warnAboutUnseen(r); }
             warnAboutOutsideParents(r);
             warnAboutContracts(r);
             warnAboutWonDeals(r);
             warnAboutDuplicates(r);
-            warnAboutUnseen(r);
-            for (Node n : r.nodes) {
-                if (r.everything && n.depth == 0) { continue; }
-                if (leftOut.containsKey(n)) { scanAvailable(r, n, leftOut.get(n)); }
+            if (!r.notChecked.isEmpty()) {
+                r.warnings.add('This plan is wide, and no room was left to check: ' + String.join(r.notChecked, ', ') + '.');
             }
         }
         return r;
@@ -856,6 +1033,38 @@ public with sharing class DeepClonePlan {
         return path.replaceAll('\\s*\\*', '');
     }
 
+    /** One more condition that a kind of record must meet. */
+    private static void addKindFilter(Map<String, List<String>> byKind, Schema.SObjectType kind, String condition) {
+        if (kind == null) { return; }
+        String name = kind.getDescribe().getName();
+        if (!byKind.containsKey(name)) { byKind.put(name, new List<String>()); }
+        if (!byKind.get(name).contains(condition)) { byKind.get(name).add(condition); }
+    }
+
+    /** The conditions of a kind of record as one. */
+    private static String allOf(List<String> conditions) {
+        return conditions.size() == 1 ? conditions[0] : '(' + String.join(conditions, ') AND (') + ')';
+    }
+
+    /**
+     * A preview says how many records of a list its condition leaves out, so that nobody has to guess the
+     * number. One query for each list with a condition, from the queries the walk has left.
+     */
+    private static void countLeftOut(Resolved r) {
+        Map<String, Node> byPath = new Map<String, Node>();
+        for (Node n : r.nodes) { byPath.put(n.path, n); }
+        for (Node n : r.nodes) {
+            if (n.filter == null || !room(r, 'how many records the conditions leave out')) { continue; }
+            String key = n.path.toLowerCase();
+            String quirk = quirkFilter(n.objectName, info(n.objectName));
+            Integer inList = Database.countQueryWithBinds(
+                'SELECT COUNT() FROM ' + n.objectName + ' WHERE ' + n.parentField + ' IN :ids' + (quirk != null ? ' AND ' + quirk : ''),
+                new Map<String, Object>{ 'ids' => byPath.get(n.path.contains('.') ? n.path.substringBeforeLast('.') : '').sourceIds },
+                AccessLevel.USER_MODE);
+            r.filteredOut.put(key, inList - n.sourceIds.size() - (r.takenCount.containsKey(key) ? r.takenCount.get(key) : 0));
+        }
+    }
+
     /** The names of a plan as text, with the star of a list that was asked for at all levels. */
     private static String joinPaths(Set<String> paths, Set<String> deep) {
         List<String> out = new List<String>();
@@ -866,11 +1075,13 @@ public with sharing class DeepClonePlan {
     /**
      * The depth limit ends the walk at this level. The lists below it that the plan would have copied, by
      * default or as a further level of a list, are only counted: the plan names the ones that hold records
-     * instead of leaving them out without a word.
+     * instead of leaving them out without a word. With everything asked for, the lists the request leaves
+     * out are counted too, as on every other level.
      */
     private static void lookBelow(Resolved r, Node parent, ObjInfo parentInfo, Set<String> include, Set<String> exclude,
                                   Set<String> endings, Boolean noDefaults, Set<String> neverObjects, Set<String> unwantedObjects) {
-        List<Schema.ChildRelationship> rels = new List<Schema.ChildRelationship>();
+        List<Look> looks = new List<Look>();
+        Set<String> wantedRels = new Set<String>();
         Set<String> seen = new Set<String>();
         for (Schema.ChildRelationship cr : parentInfo.d.getChildRelationships()) {
             String rel = cr.getRelationshipName();
@@ -881,23 +1092,19 @@ public with sharing class DeepClonePlan {
             String canon = canonical(key, r.deepPaths);
             Boolean leftOut = exclude.contains(key) || exclude.contains(canon);
             for (String e : endings) { if (ending(rel).endsWith(e)) { leftOut = true; } }
-            Boolean wanted = (canon != key && include.contains(canon)) || (isDefaultChild(cr, unwantedObjects) && !noDefaults);
-            if (wanted && !leftOut) { rels.add(cr); }
+            Boolean wanted = (canon != key && include.contains(canon)) || (isDefaultChild(cr, unwantedObjects) && !noDefaults) ||
+                (r.everything && !unwantedObjects.contains(childName));
+            if (wanted && !leftOut) { wantedRels.add(rel); }
+            if (r.everything || wantedRels.contains(rel)) { looks.add(new Look(cr, false)); }
         }
-        Map<String, Integer> counts = new Map<String, Integer>();
-        Set<String> unknown = new Set<String>();
-        Map<String, Object> binds = new Map<String, Object>{ 'ids' => parent.sourceIds };
-        for (Integer i = 0; i < rels.size(); i += 20) {
-            List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
-            for (Integer j = i; j < rels.size() && j < i + 20; j++) { batch.add(rels[j]); }
-            countChildren(parent.objectName, batch, binds, 1, counts, unknown, 80);
-        }
-        for (Schema.ChildRelationship cr : rels) {
-            String rel = cr.getRelationshipName();
-            String name = show(canonical(parent.path == '' ? rel : parent.path + '.' + rel, r.deepPaths)) +
-                ' (' + cr.getChildSObject().getDescribe().getName() + ')';
-            if (counts.containsKey(rel) && !r.below.contains(name)) { r.below.add(name); }
-            if (unknown.contains(rel) && !r.belowUnknown.contains(name)) { r.belowUnknown.add(name); }
+        Lists lists = new Lists();
+        readLists(parent, looks, lists);
+        for (Look l : looks) {
+            String name = show(canonical(parent.path == '' ? l.rel : parent.path + '.' + l.rel, r.deepPaths)) +
+                ' (' + l.cr.getChildSObject().getDescribe().getName() + ')';
+            Boolean wanted = wantedRels.contains(l.rel);
+            if (lists.counts.containsKey(l.rel)) { addOnce(wanted ? r.below : r.available, wanted ? name : name + ': has records'); }
+            if (lists.unknown.contains(l.rel)) { addOnce(wanted ? r.belowUnknown : r.unchecked, name); }
         }
     }
 
@@ -1053,16 +1260,45 @@ public with sharing class DeepClonePlan {
         }
     }
 
-    /** Salesforce makes the task of an email by itself, also for a copied email. Copying it as well would double it. */
-    private static Set<Id> tasksOfCopiedEmails(Resolved r, List<SObject> tasks) {
-        Set<Id> found = new Set<Id>();
-        Boolean emails = false;
-        for (Node n : r.nodes) { if (n.objectName == 'EmailMessage') { emails = true; } }
-        if (!emails || tasks.isEmpty()) { return found; }
-        for (EmailMessage m : [SELECT Id, ActivityId FROM EmailMessage WHERE ActivityId IN :tasks WITH USER_MODE]) {
-            if (r.allSourceIds.contains(m.Id)) { found.add(m.ActivityId); }
+    /**
+     * Salesforce makes the task of an email by itself, also for a copied email. Copying the source's task as
+     * well would double it, so the tasks of the plan's emails leave the plan, with whatever hangs under them.
+     * Done once the whole tree is known: a task can be found on one path before its email is on another.
+     *
+     * @return true when it took a query, which a run of the plan takes again
+     */
+    private static Boolean dropTasksOfEmails(Resolved r) {
+        List<Id> emails = new List<Id>();
+        Boolean tasks = false;
+        for (Node n : r.nodes) {
+            if (n.objectName == 'EmailMessage') { emails.addAll(n.sourceIds); }
+            if (n.objectName == 'Task' && n.depth > 0 && !n.sourceIds.isEmpty()) { tasks = true; }
         }
-        return found;
+        if (emails.isEmpty() || !tasks) { return false; }
+        Set<Id> gone = new Set<Id>();
+        for (EmailMessage m : [SELECT ActivityId FROM EmailMessage WHERE Id IN :emails AND ActivityId != null WITH USER_MODE]) {
+            if (m.ActivityId != r.sourceId) { gone.add(m.ActivityId); }
+        }
+        // A parent comes before its children in the plan, so one pass also finds what hangs under such a task.
+        for (Node n : r.nodes) {
+            List<Id> kept = new List<Id>();
+            for (Id i : n.sourceIds) {
+                if (gone.contains(i) || gone.contains(r.parentOf.get(i))) { gone.add(i); } else { kept.add(i); }
+            }
+            Integer left = n.sourceIds.size() - kept.size();
+            if (left == 0) { continue; }
+            r.emailTasks.put(n.path.toLowerCase(), left);
+            r.total -= left;
+            n.sourceIds = kept;
+        }
+        r.allSourceIds.removeAll(gone);
+        for (Id i : gone) { r.parentOf.remove(i); }
+        List<String> stamps = new List<String>();
+        for (String s : r.stamps) {
+            if (!gone.contains((Id) s.substringBefore('@'))) { stamps.add(s); }
+        }
+        r.stamps = stamps;
+        return true;
     }
 
     /** An included path that was never reached: wrong name, too deep, parent left out, or simply empty. */
@@ -1072,6 +1308,8 @@ public with sharing class DeepClonePlan {
             r.errors.add(unknownPath(inputName, path, knownPaths));
             return;
         }
+        // The walk ended early: the path may lie in the part nobody looked at, and the plan says where it stops.
+        if (r.stoppedBy != null) { return; }
         List<String> parts = path.split('\\.');
         if (parts.size() > maxDepth) {
             r.errors.add('"' + show(path) + '" is ' + parts.size() + ' levels below the record. One clone copies at most ' + maxDepth + ' levels.');
@@ -1162,7 +1400,7 @@ public with sharing class DeepClonePlan {
             if (isDetail || intoTree) { fields.add(f); }
         }
         if (fields.isEmpty()) { return true; }
-        if (Limits.getQueries() > 80) { return false; }
+        if (Limits.getQueries() >= CHECK_BUDGET) { return false; }
         Map<String, Integer> outside = new Map<String, Integer>();
         Map<String, Integer> original = new Map<String, Integer>();
         try {
@@ -1201,7 +1439,8 @@ public with sharing class DeepClonePlan {
      */
     private static void warnAboutContracts(Resolved r) {
         for (Node n : r.nodes) {
-            if (n.objectName != 'Order' || n.sourceIds.isEmpty() || !info('Order').settable.containsKey('contractid') || Limits.getQueries() > 90) { continue; }
+            if (n.objectName != 'Order' || n.sourceIds.isEmpty() || !info('Order').settable.containsKey('contractid') ||
+                !room(r, 'whether copied orders lose their contract')) { continue; }
             Integer count = 0;
             for (SObject row : Database.queryWithBinds('SELECT AccountId, ContractId FROM Order WHERE Id IN :ids AND ContractId != null',
                     new Map<String, Object>{ 'ids' => n.sourceIds }, AccessLevel.USER_MODE)) {
@@ -1216,10 +1455,11 @@ public with sharing class DeepClonePlan {
     /** A copied deal that is already won counts as revenue again. */
     private static void warnAboutWonDeals(Resolved r) {
         for (Node n : r.nodes) {
-            if (n.objectName != 'Opportunity' || n.sourceIds.isEmpty() || (n.depth == 0 && r.targetParentId != null) || Limits.getQueries() > 90) { continue; }
+            if (n.objectName != 'Opportunity' || n.sourceIds.isEmpty() || (n.depth == 0 && r.targetParentId != null)) { continue; }
             Map<String, String> sets = r.setByObject.get('opportunity');
             Map<String, String> rootSets = n.depth == 0 ? r.setByObject.get(ROOT) : null;
             if ((sets != null && sets.containsKey('stagename')) || (rootSets != null && rootSets.containsKey('stagename'))) { continue; }
+            if (!room(r, 'whether copied opportunities are already won')) { continue; }
             Integer won = [SELECT COUNT() FROM Opportunity WHERE Id IN :n.sourceIds AND IsWon = true WITH USER_MODE];
             if (won > 0) {
                 r.warnings.add((n.depth == 0 ? 'This opportunity' : show(n.path) + ': ' + won + ' of them') + (won == 1 ? ' is' : ' are') +
@@ -1234,7 +1474,7 @@ public with sharing class DeepClonePlan {
         for (Node n : r.nodes) {
             if (!n.sourceIds.isEmpty() && !(n.depth == 0 && r.targetParentId != null)) { names.add(n.objectName); }
         }
-        if (names.isEmpty() || Limits.getQueries() > 90) { return; }
+        if (names.isEmpty() || !room(r, 'whether duplicate rules cover the copies')) { return; }
         Set<String> ruled = new Set<String>();
         for (DuplicateRule d : [SELECT SobjectType FROM DuplicateRule WHERE IsActive = true AND SobjectType IN :names WITH SYSTEM_MODE]) {
             ruled.add(d.SobjectType);
@@ -1246,36 +1486,40 @@ public with sharing class DeepClonePlan {
     }
 
     private static void addUnseen(Resolved r, Node parent, Schema.ChildRelationship cr) {
-        if (!r.unseen.containsKey(parent)) { r.unseen.put(parent, new List<Schema.ChildRelationship>()); }
-        r.unseen.get(parent).add(cr);
+        if (!r.unseen.containsKey(parent.path)) { r.unseen.put(parent.path, new List<Schema.ChildRelationship>()); }
+        r.unseen.get(parent.path).add(cr);
     }
 
-    /** The clone runs with the user's own access. Records the user cannot see would be missing without a word. */
+    /**
+     * The clone runs with the user's own access. Records the user cannot see, and lists the user may not
+     * copy, would be missing without a word.
+     */
     private static void warnAboutUnseen(Resolved r) {
         Unseen look = new Unseen();
-        Set<String> hidden = new Set<String>();
         List<String> unchecked = new List<String>();
         for (Node n : r.nodes) {
-            if (n.depth == 0) { continue; }
-            Boolean more = Limits.getQueries() > 70 ? null : look.hasMore(n, parentIds(r, n));
-            if (more == null) { unchecked.add(show(n.path)); } else if (more) { hidden.add(show(n.path)); }
-        }
-        for (Node n : r.unseen.keySet()) {
+            if (n.depth > 0) {
+                // Two counts for each list of the plan.
+                Boolean more = Limits.getQueries() >= CHECK_BUDGET - 1 ? null : look.hasMore(n, parentIds(r, n));
+                if (more == null) { unchecked.add(show(n.path)); } else if (more) { addOnce(r.hidden, show(n.path)); }
+            }
+            if (!r.unseen.containsKey(n.path)) { continue; }
             Set<String> unknown = new Set<String>();
-            for (String rel : look.withRecords(n, r.unseen.get(n), unknown)) { hidden.add(show(n.path == '' ? rel : n.path + '.' + rel)); }
+            for (String rel : look.withRecords(n, r.unseen.get(n.path), unknown)) { addOnce(r.hidden, show(n.path == '' ? rel : n.path + '.' + rel)); }
             for (String rel : unknown) { unchecked.add(show(n.path == '' ? rel : n.path + '.' + rel)); }
         }
-        if (!hidden.isEmpty()) {
-            r.warnings.add('You do not have access to some records under ' + String.join(new List<String>(hidden), ', ') +
+        r.unseenUnchecked = unchecked.size();
+        if (!r.hidden.isEmpty()) {
+            r.warnings.add('You do not have access to some records under ' + String.join(r.hidden, ', ') +
                 '. They are NOT copied. For a complete copy, someone with access to all of them has to run the clone.');
         }
         if (!unchecked.isEmpty()) {
-            // A wide plan leaves no room for this check. The lists it copies come first: a few are named, the rest counted.
+            // A wide plan leaves no room for this check. A few lists are named, the rest counted.
             Integer more = unchecked.size() - 5;
             while (unchecked.size() > 5) { unchecked.remove(5); }
             r.warnings.add('Whether you can see every record could not be checked for ' + String.join(unchecked, ', ') +
                 (more > 0 ? ' and ' + more + ' more lists' : '') +
-                (Limits.getQueries() > 70 ? ' (the plan is too wide to check them all)' : '') +
+                (Limits.getQueries() >= CHECK_BUDGET - 1 ? ' (the plan is too wide to check them all)' : '') +
                 '. Records you cannot see are NOT copied.');
         }
     }
@@ -1314,62 +1558,68 @@ public with sharing class DeepClonePlan {
 
         /** @param unknown filled with the lists that could not be checked */
         public Set<String> withRecords(Node parent, List<Schema.ChildRelationship> rels, Set<String> unknown) {
-            Map<String, Integer> found = new Map<String, Integer>();
-            Map<String, Object> binds = new Map<String, Object>{ 'ids' => parent.sourceIds };
-            for (Integer i = 0; i < rels.size(); i += 20) {
-                List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
-                for (Integer j = i; j < rels.size() && j < i + 20; j++) { batch.add(rels[j]); }
-                countChildren(parent.objectName, batch, binds, 1, found, unknown, 75, AccessLevel.SYSTEM_MODE);
-            }
-            return found.keySet();
+            List<Look> looks = new List<Look>();
+            for (Schema.ChildRelationship cr : rels) { looks.add(new Look(cr, false)); }
+            Lists lists = new Lists();
+            lists.asSystem = true;
+            lists.budget = CHECK_BUDGET;
+            readLists(parent, looks, lists);
+            unknown.addAll(lists.unknown);
+            return lists.counts.keySet();
         }
     }
 
-    /** "Everything": the related lists of the record itself that hold records and may be copied. */
-    @TestVisible private static Integer everythingBudget = 40;
+    /** True when nothing is closed to this user: every record can be seen, and every object that can be created at all. */
+    private static Boolean modifiesAllData() {
+        return [SELECT COUNT() FROM PermissionSetAssignment
+                WHERE AssigneeId = :UserInfo.getUserId() AND IsActive = true AND PermissionSet.PermissionsModifyAllData = true
+                WITH SYSTEM_MODE] > 0;
+    }
 
-    private static Set<String> listsWithRecords(Resolved r, ObjInfo root, Set<String> exclude, Set<String> endings,
-                                                Set<String> unwantedObjects, Set<String> neverObjects, List<String> unchecked) {
-        List<Schema.ChildRelationship> rels = new List<Schema.ChildRelationship>();
-        Set<String> seen = new Set<String>();
-        for (Schema.ChildRelationship cr : root.d.getChildRelationships()) {
-            String rel = cr.getRelationshipName();
-            if (rel == null || cr.isDeprecatedAndHidden() || seen.contains(rel.toLowerCase())) { continue; }
-            seen.add(rel.toLowerCase());
-            Schema.DescribeSObjectResult cd = cr.getChildSObject().getDescribe();
-            Boolean leaveOut = isNever(cd.getName()) || exclude.contains(rel.toLowerCase()) || unwantedObjects.contains(cd.getName()) ||
-                neverObjects.contains(cd.getName().toLowerCase()) || !cd.isAccessible() || !cd.isQueryable() || !cd.isCreateable() ||
-                !cr.getField().getDescribe().isCreateable();
-            for (String e : endings) { if (ending(rel).endsWith(e)) { leaveOut = true; } }
-            if (!leaveOut) { rels.add(cr); }
-        }
-        Map<String, Integer> counts = new Map<String, Integer>();
-        Set<String> unknown = new Set<String>();
-        Map<String, Object> binds = new Map<String, Object>{ 'ids' => new List<Id>{ r.sourceId } };
-        for (Integer i = 0; i < rels.size(); i += 20) {
-            List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
-            for (Integer j = i; j < rels.size() && j < i + 20; j++) { batch.add(rels[j]); }
-            countChildren(root.name, batch, binds, 1, counts, unknown, everythingBudget);
-        }
-        // A list that cannot be read together with others may still answer when it is asked alone.
-        for (Schema.ChildRelationship cr : rels) {
-            String rel = cr.getRelationshipName();
-            if (!unknown.contains(rel)) { continue; }
-            try {
-                if (Limits.getQueries() >= everythingBudget) { throw new PlanException('no room'); }
-                if (!Database.queryWithBinds('SELECT Id FROM ' + cr.getChildSObject().getDescribe().getName() + ' WHERE ' +
-                        cr.getField().getDescribe().getName() + ' IN :ids LIMIT 1', binds, AccessLevel.USER_MODE).isEmpty()) { counts.put(rel, 1); }
-            } catch (Exception e) {
-                unchecked.add(rel);
-            }
-        }
-        Set<String> out = new Set<String>();
-        for (String rel : counts.keySet()) { out.add(rel.toLowerCase()); }
-        return out;
+    /**
+     * Looking at the lists of every object in a wide tree takes CPU time, about a sixth of a second for each
+     * object. That limit cannot be caught either, so the walk ends at seven tenths of it.
+     */
+    private static Boolean cpuSpent() {
+        return Limits.getCpuTime() > Limits.getLimitCpuTime() * 7 / 10;
+    }
+
+    /**
+     * True while this request has queries left for a check that is not the plan itself. Otherwise the plan
+     * says which check it had no room for.
+     */
+    private static Boolean room(Resolved r, String check) {
+        if (Limits.getQueries() < CHECK_BUDGET) { return true; }
+        addOnce(r.notChecked, check);
+        return false;
     }
 
     public static Boolean losesContract(Resolved r, SObject order) {
         return r.allSourceIds.contains((Id) order.get('AccountId')) && !r.allSourceIds.contains((Id) order.get('ContractId'));
+    }
+
+    /** The signs of a condition. The name of a list has none of them. */
+    private static final Pattern CONDITION_SIGNS = Pattern.compile('[\\[\\]=<>!\'"]');
+
+    /**
+     * Lists are named, and a condition goes in childFilters. A name that carries a condition is taken out
+     * and refused: left in, it would name nothing, and the plan would be made as if nobody had asked.
+     */
+    private static void refuseConditions(Resolved r, String inputName, Set<String> names) {
+        List<String> found = new List<String>();
+        for (String p : new List<String>(names)) {
+            if (!CONDITION_SIGNS.matcher(p).find()) { continue; }
+            names.remove(p);
+            found.add(p);
+        }
+        if (found.isEmpty()) { return; }
+        // Said in whole sentences, without a pattern to fill in: a model fills a pattern with the condition
+        // it was given, and for a list that was to be left out that is the wrong way round.
+        r.errors.add(inputName + ' takes the names of related lists, and this carries a condition: ' + String.join(found, ', ') + '. ' +
+            (inputName == 'excludeChildren' ?
+                'To leave out only some records of a list, take the list out of excludeChildren and give childFilters the condition ' +
+                'of the records that ARE copied: the opposite of what is to be left out.' :
+                'Name the list without the condition, and give the condition to childFilters: it says which records of the list are copied.'));
     }
 
     private static String unknownPath(String inputName, String path, Set<String> knownPaths) {
@@ -1385,108 +1635,198 @@ public with sharing class DeepClonePlan {
             (near.isEmpty() ? '. Use the exact paths the preview lists.' : '. Did you mean: ' + show(String.join(near, ', ')) + '?');
     }
 
-    /** Children that exist but are not part of the plan, so the agent can offer them. */
-    private static void scanAvailable(Resolved r, Node parent, List<Schema.ChildRelationship> rels) {
-        if (rels.isEmpty()) { return; }
-        Boolean isRoot = parent.depth == 0;
-        Integer cap = isRoot ? 60 : 20;
-        // Custom objects first: they are the ones a user is most likely to mean.
-        List<Schema.ChildRelationship> ordered = new List<Schema.ChildRelationship>();
-        for (Schema.ChildRelationship cr : rels) {
-            if (cr.getChildSObject().getDescribe().isCustom()) { ordered.add(cr); }
-        }
-        for (Schema.ChildRelationship cr : rels) {
-            if (!cr.getChildSObject().getDescribe().isCustom()) { ordered.add(cr); }
-        }
-        List<Id> sample = new List<Id>();
-        for (Id i : parent.sourceIds) {
-            sample.add(i);
-            if (sample.size() == 20) { break; }
-        }
-        Map<String, Object> binds = new Map<String, Object>{ 'ids' => sample };
-        Integer perParent = isRoot ? 101 : 1;
+    // ---------------------------------------------------------------------------------------
+    // Reading a level: 20 lists in one query
+    // ---------------------------------------------------------------------------------------
 
-        for (Integer i = 0; i < ordered.size() && i < cap; i += 20) {
-            List<Schema.ChildRelationship> batch = new List<Schema.ChildRelationship>();
-            for (Integer j = i; j < ordered.size() && j < i + 20 && j < cap; j++) { batch.add(ordered[j]); }
-            Map<String, Integer> counts = new Map<String, Integer>();
-            countChildren(parent.objectName, batch, binds, perParent, counts, new Set<String>(), 50);
-            for (Schema.ChildRelationship cr : batch) {
-                Integer c = counts.get(cr.getRelationshipName());
-                if (c == null) { continue; }
-                String path = parent.path == '' ? cr.getRelationshipName() : parent.path + '.' + cr.getRelationshipName();
-                // Below a list that is copied at all levels, a list is named once, not once for each level.
-                String listPath = canonical(path, r.deepPaths);
-                if (listPath == canonical(parent.path, r.deepPaths)) { listPath = path; }
-                String howMany = !isRoot ? 'has records' : (c > 100 ? 'more than 100 records' : c + (c == 1 ? ' record' : ' records'));
-                String line = show(listPath) + ' (' + cr.getChildSObject().getDescribe().getName() + '): ' + howMany;
-                if (!r.available.contains(line)) { r.available.add(line); }
+    /** One related list in such a query: its records are read to be copied, or it is only asked whether it holds any. */
+    private class Look {
+        public Schema.ChildRelationship cr;
+        public String rel;
+        public Boolean read;
+        /** An admin rule never copies this list. */
+        public Boolean blocked = false;
+
+        public Look(Schema.ChildRelationship cr, Boolean read) {
+            this.cr = cr;
+            this.rel = cr.getRelationshipName();
+            this.read = read;
+        }
+
+        /** @param most how many records of the list one parent returns */
+        public String subquery(Integer most) {
+            Schema.SObjectType child = cr.getChildSObject();
+            String name = child.getDescribe().getName();
+            String quirk = quirkFilter(name, name == 'Contact' ? info(child) : null);
+            return '(SELECT Id' + (read ? ', ' + cr.getField().getDescribe().getName() + (hasStamp(child) ? ', LastModifiedDate' : '') : '') +
+                ' FROM ' + rel + (quirk == null ? '' : ' WHERE ' + quirk) + ' LIMIT ' + most + ')';
+        }
+    }
+
+    /** How the lists of one level are asked, and what they answered. */
+    private class Lists {
+        /** Only the check for records this user cannot see reads as the system, see Unseen. */
+        public Boolean asSystem = false;
+        /** No query is made once the request has made this many. */
+        public Integer budget = walkBudget;
+        /** How far a list that is only looked at is counted. */
+        public Integer countUpTo = 1;
+        /** list -> its records, for a list that is read to be copied. No entry: none. */
+        public Map<String, List<SObject>> rows = new Map<String, List<SObject>>();
+        /** list -> how many records it holds, for a list that is only looked at. No entry: none. */
+        public Map<String, Integer> counts = new Map<String, Integer>();
+        /** lists to copy that are read on their own: with a condition, longer than this query returns, or not readable in it */
+        public Set<String> alone = new Set<String>();
+        /** of those, the lists this request had no subquery left for */
+        public Set<String> spilled = new Set<String>();
+        /** lists nothing is known about: no room was left to look, or the look failed */
+        public Set<String> unknown = new Set<String>();
+        /** the queries made. A run of the plan makes them again. */
+        public Integer queries = 0;
+    }
+
+    /** Asks the lists of one level, 20 in a query: more subqueries than that Salesforce does not take. */
+    private static void readLists(Node parent, List<Look> looks, Lists out) {
+        // A level that lost its records (the tasks of copied emails) has nothing below it to ask about.
+        if (parent.sourceIds.isEmpty()) { return; }
+        for (Integer i = 0; i < looks.size(); i += 20) {
+            List<Look> batch = new List<Look>();
+            for (Integer j = i; j < looks.size() && j < i + 20; j++) { batch.add(looks[j]); }
+            readBatch(parent, batch, out);
+        }
+    }
+
+    /**
+     * One query on the parents with a subquery for each list. A list that cannot be asked this way fails
+     * the whole query, so on a failure the batch is halved until that list is alone.
+     */
+    private static void readBatch(Node parent, List<Look> batch, Lists out) {
+        if (Limits.getQueries() >= out.budget || cpuSpent()) {
+            for (Look l : batch) { out.unknown.add(l.rel); }
+            return;
+        }
+        // Each subquery also counts against a second limit, 300 in one request. Past it, a list to copy can
+        // still be read on its own.
+        if (Limits.getAggregateQueries() + batch.size() > Limits.getLimitAggregateQueries() - 5) {
+            for (Look l : batch) {
+                if (l.read) { out.alone.add(l.rel); out.spilled.add(l.rel); } else { out.unknown.add(l.rel); }
+            }
+            return;
+        }
+        // Every parent and every record found is a row, and one request may read 50,000. So a parent returns
+        // only so many records of a list, and a list that reaches that number is read on its own.
+        Integer rowsLeft = Limits.getLimitQueryRows() - Limits.getQueryRows() - ROW_MARGIN;
+        Integer most = Math.min(MOST_PER_PARENT, (rowsLeft / parent.sourceIds.size() - 1) / batch.size());
+        if (most >= 1) {
+            try {
+                String q = 'SELECT Id';
+                for (Look l : batch) { q += ', ' + l.subquery(l.read ? most : Math.min(most, out.countUpTo)); }
+                q += ' FROM ' + parent.objectName + ' WHERE Id IN :ids';
+                Map<String, Object> binds = new Map<String, Object>{ 'ids' => parent.sourceIds };
+                Map<String, List<SObject>> found = new Map<String, List<SObject>>();
+                Set<String> full = new Set<String>();
+                // Only a query that runs inside Unseen passes over sharing.
+                for (SObject row : out.asSystem ? new Unseen().rows(q, binds) : Database.queryWithBinds(q, binds, AccessLevel.USER_MODE)) {
+                    for (Look l : batch) {
+                        List<SObject> kids = row.getSObjects(l.rel);
+                        if (kids == null || kids.isEmpty()) { continue; }
+                        if (l.read && kids.size() >= most) { full.add(l.rel); }
+                        if (!found.containsKey(l.rel)) { found.put(l.rel, new List<SObject>()); }
+                        found.get(l.rel).addAll(kids);
+                    }
+                }
+                for (Look l : batch) {
+                    List<SObject> kids = found.get(l.rel);
+                    if (kids != null && l.read) { out.rows.put(l.rel, kids); }
+                    if (kids != null && !l.read) { out.counts.put(l.rel, kids.size()); }
+                    // What was read of a longer list still tells that it holds records.
+                    if (full.contains(l.rel)) { out.alone.add(l.rel); }
+                }
+                out.queries++;
+                return;
+            } catch (Exception e) {
+                // Falls through to the halves.
+            }
+        }
+        if (batch.size() == 1) {
+            if (batch[0].read) { out.alone.add(batch[0].rel); } else { out.unknown.add(batch[0].rel); }
+            return;
+        }
+        List<Look> first = new List<Look>();
+        List<Look> second = new List<Look>();
+        for (Integer i = 0; i < batch.size(); i++) {
+            if (i < batch.size() / 2) { first.add(batch[i]); } else { second.add(batch[i]); }
+        }
+        readBatch(parent, first, out);
+        readBatch(parent, second, out);
+    }
+
+    /**
+     * A preview also says what the plan does not copy: which of the other lists hold records. It runs after
+     * the walk, so it only takes what the plan itself did not need, and a list it could not ask is named.
+     */
+    private static void lookAtOthers(Resolved r, Map<String, List<Look>> others) {
+        for (Node parent : r.nodes) {
+            List<Look> looks = others.get(parent.path);
+            if (looks == null) { continue; }
+            Lists lists = new Lists();
+            lists.countUpTo = parent.depth == 0 ? 101 : 1;
+            readLists(parent, looks, lists);
+            List<String> unknown = new List<String>();
+            for (Look l : looks) {
+                String path = parent.path == '' ? l.rel : parent.path + '.' + l.rel;
+                String childName = l.cr.getChildSObject().getDescribe().getName();
+                Integer found = lists.counts.get(l.rel);
+                if (lists.unknown.contains(l.rel)) {
+                    unknown.add(l.rel);
+                } else if (found != null && l.blocked) {
+                    r.blockedPaths.put(path.toLowerCase(), show(path) + ' (' + childName + '): never copied');
+                } else if (found != null) {
+                    // Below a list that is copied at all levels, a list is named once, not once for each level.
+                    String listPath = canonical(path, r.deepPaths);
+                    if (listPath == canonical(parent.path, r.deepPaths)) { listPath = path; }
+                    addOnce(r.available, show(listPath) + ' (' + childName + '): ' +
+                        (parent.depth > 0 ? 'has records' : (found > 100 ? 'more than 100 records' : some(found, 'record'))));
+                }
+            }
+            // Nobody asked for these lists, so a level gets one line for them and not one for each.
+            if (!unknown.isEmpty()) {
+                r.unchecked.add((parent.path == '' ? 'Of the record itself' : 'Below ' + show(parent.path)) + ': ' + shortList(unknown));
             }
         }
     }
 
     /**
-     * One query with a subquery per relationship, to learn which relationships have records.
-     * A relationship that cannot be used in a subquery fails the whole query, so on failure the
-     * batch is halved until the bad one is alone. Relationships that could not be checked (bad
-     * alone, or the query budget is used up) go to unknown.
+     * Everything was asked for and the walk ends inside a level. Of the lists of that level from this one on,
+     * those that hold records the plan does not have yet are named as not copied. Where nobody could look,
+     * the level itself is named: the plan did not look at everything below it.
      */
-    private static void countChildren(String parentObject, List<Schema.ChildRelationship> batch,
-                                      Map<String, Object> binds, Integer perParent,
-                                      Map<String, Integer> counts, Set<String> unknown, Integer queryBudget) {
-        countChildren(parentObject, batch, binds, perParent, counts, unknown, queryBudget, AccessLevel.USER_MODE);
-    }
-
-    private static void countChildren(String parentObject, List<Schema.ChildRelationship> batch,
-                                      Map<String, Object> binds, Integer perParent, Map<String, Integer> counts,
-                                      Set<String> unknown, Integer queryBudget, AccessLevel level) {
-        if (batch.isEmpty()) { return; }
-        // Each subquery also counts against a second limit (300 in one transaction).
-        if (Limits.getQueries() >= queryBudget ||
-            Limits.getAggregateQueries() + batch.size() > Limits.getLimitAggregateQueries() - 5) {
-            for (Schema.ChildRelationship cr : batch) { unknown.add(cr.getRelationshipName()); }
-            return;
-        }
-        // Every parent and every child found is a row, and one request may read 50,000. With many parents
-        // the lists are asked for in smaller groups.
-        Long rows = (Long) ((List<Id>) binds.get('ids')).size() * (1 + batch.size() * perParent);
-        Boolean fits = rows <= Limits.getLimitQueryRows() - Limits.getQueryRows() - 10000;
-        if (fits) {
-            try {
-                String q = 'SELECT Id';
-                for (Schema.ChildRelationship cr : batch) {
-                    q += ', (SELECT Id FROM ' + cr.getRelationshipName() + ' LIMIT ' + perParent + ')';
+    private static void leaveRest(Resolved r, Node parent, List<Schema.ChildRelationship> toCopy, Integer first, Lists lists) {
+        Boolean notLooked = false;
+        for (Integer i = first; i < toCopy.size(); i++) {
+            String rel = toCopy[i].getRelationshipName();
+            Boolean holds = false;
+            if (lists.rows.containsKey(rel)) {
+                for (SObject row : lists.rows.get(rel)) {
+                    if (!r.allSourceIds.contains(row.Id)) { holds = true; break; }
                 }
-                q += ' FROM ' + parentObject + ' WHERE Id IN :ids';
-                Map<String, Integer> found = new Map<String, Integer>();
-                // Only a query that runs inside Unseen passes over sharing.
-                for (SObject row : level == AccessLevel.SYSTEM_MODE ? new Unseen().rows(q, binds) : Database.queryWithBinds(q, binds, level)) {
-                    for (Schema.ChildRelationship cr : batch) {
-                        String rel = cr.getRelationshipName();
-                        List<SObject> kids = row.getSObjects(rel);
-                        if (kids != null && !kids.isEmpty()) {
-                            found.put(rel, (found.containsKey(rel) ? found.get(rel) : 0) + kids.size());
-                        }
-                    }
-                }
-                counts.putAll(found);
-                return;
-            } catch (Exception e) {
-                fits = false;
+            }
+            if (holds) {
+                r.notReached.add(show(parent.path == '' ? rel : parent.path + '.' + rel) + ' (' + toCopy[i].getChildSObject().getDescribe().getName() + ')');
+            } else if (lists.alone.contains(rel) || lists.unknown.contains(rel)) {
+                notLooked = true;
             }
         }
-        if (batch.size() == 1) {
-            unknown.add(batch[0].getRelationshipName());
-            return;
+        if (notLooked) { r.notLookedBelow.add((parent.path == '' ? 'the record itself' : show(parent.path)) + ' (not all of it)'); }
+    }
+
+    /** True when records of this object can have related lists that a clone copies. */
+    private static Boolean hasLists(String objectName) {
+        for (Schema.ChildRelationship cr : info(objectName).d.getChildRelationships()) {
+            if (cr.getRelationshipName() != null && !cr.isDeprecatedAndHidden() &&
+                !isNever(cr.getChildSObject().getDescribe().getName()) && isCopyable(cr)) { return true; }
         }
-        Integer half = batch.size() / 2;
-        List<Schema.ChildRelationship> first = new List<Schema.ChildRelationship>();
-        List<Schema.ChildRelationship> second = new List<Schema.ChildRelationship>();
-        for (Integer i = 0; i < batch.size(); i++) {
-            if (i < half) { first.add(batch[i]); } else { second.add(batch[i]); }
-        }
-        countChildren(parentObject, first, binds, perParent, counts, unknown, queryBudget, level);
-        countChildren(parentObject, second, binds, perParent, counts, unknown, queryBudget, level);
+        return false;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1532,6 +1872,13 @@ public with sharing class DeepClonePlan {
         // The fields of the top record that a rule of the template about that record leaves empty, or would.
         Set<String> emptiedOnTop = new Set<String>();
         Map<String, String> sets = parsePairs(r.request.setFields, 'setFields', r.errors);
+        if (sets.containsKey(ALL_DATES)) {
+            try {
+                r.dateShift = new DateShift(unquote(sets.get(ALL_DATES)).toLowerCase());
+            } catch (Exception e) {
+                r.errors.add('setFields: allDates needs one signed whole number and a unit, such as +1y, -2m or +14d.');
+            }
+        }
         for (Boolean ofTemplate : new List<Boolean>{ false, true }) {
             for (String item : parseList(r.request.clearFields)) {
                 if (templateRules.contains(item) != ofTemplate) { continue; }
@@ -1573,6 +1920,7 @@ public with sharing class DeepClonePlan {
             }
 
             for (String item : sets.keySet()) {
+                if (item == ALL_DATES) { continue; }
                 if (templateRules.contains(item) != ofTemplate) { continue; }
                 String obj = item.contains('.') ? objectKey(r, objectsInTree, item.substringBeforeLast('.')) : ROOT;
                 String fld = item.contains('.') ? item.substringAfterLast('.') : item;
@@ -1586,7 +1934,7 @@ public with sharing class DeepClonePlan {
                 String raw = sets.get(item);
                 String objName = obj == ROOT ? r.rootObject.toLowerCase() : obj;
                 Set<String> never = r.neverByObject.get(objName);
-                String problem = never != null && never.contains(fld) && usesSource(raw)
+                String problem = never != null && never.contains(fld) && usesSource(fd, raw)
                     ? 'an admin rule never copies the source value of this field. Give it a new value instead'
                     : placeholderProblem(info(objName), raw);
                 if (problem == null) { problem = valueProblem(fd, raw); }
@@ -1623,6 +1971,61 @@ public with sharing class DeepClonePlan {
             templateRules.removeAll(deadSets);
         }
         requireNeverFields(r);
+        if (r.dateShift != null && r.errors.isEmpty()) { resolveDates(r); }
+    }
+
+    /** Apply the offset to each source value independently, including across leap years. */
+    public class DateShift {
+        public Integer amount;
+        public String unit;
+
+        public DateShift(String value) {
+            if (!OFFSET.matcher(value).matches()) { throw new PlanException('Invalid date offset'); }
+            amount = Integer.valueOf(value.left(value.length() - 1).removeStart('+'));
+            unit = value.right(1);
+            // Reject an offset that cannot even be represented, before saving a draft.
+            move(Date.today());
+        }
+
+        public Object move(Object source) {
+            if (source == null) { return null; }
+            if (source instanceof Date) {
+                Date day = (Date) source;
+                return unit == 'y' ? day.addYears(amount) : unit == 'm' ? day.addMonths(amount) : day.addDays(amount);
+            }
+            Datetime instant = (Datetime) source;
+            return unit == 'y' ? instant.addYears(amount) : unit == 'm' ? instant.addMonths(amount) : instant.addDays(amount);
+        }
+
+        public String label() {
+            return (amount >= 0 ? '+' : '-') + some(Math.abs(amount), unit == 'y' ? 'year' : unit == 'm' ? 'month' : 'day');
+        }
+    }
+
+    /** Derive the scope from the actual copy rules, once per type and separately for the top record. */
+    private static void resolveDates(Resolved r) {
+        List<String> signature = new List<String>();
+        for (Node n : r.nodes) {
+            if (n.sourceIds.isEmpty() || (n.depth == 0 && r.targetParentId != null)) { continue; }
+            String scope = n.depth == 0 ? ROOT : n.objectName.toLowerCase();
+            if (r.shiftFields.containsKey(scope)) { continue; }
+            ObjInfo i = info(n.objectName);
+            Set<String> names = DeepCloneEngine.shiftableDates(r, n, i);
+            r.shiftFields.put(scope, names);
+            for (String name : names) { signature.add(scope + '.' + name); }
+        }
+        signature.sort();
+        String actual = EncodingUtil.convertToHex(Crypto.generateDigest('SHA-256', Blob.valueOf(String.join(signature, ','))));
+        if (r.request.dateFieldSignature != null && r.request.dateFieldSignature != actual) {
+            r.errors.add('The date fields available for this copy have changed. Preview again before copying.');
+        }
+        r.request.dateFieldSignature = actual;
+    }
+
+    /** Prefer the required representation of linked dates (e.g. the start and duration of an event). */
+    public static Set<String> dateAliases(ObjInfo i, String field) {
+        String key = i.name.toLowerCase();
+        return NEEDED.contains(key + '.' + field) ? replacedBy(i, field) : new Set<String>();
     }
 
     /**
@@ -1765,9 +2168,16 @@ public with sharing class DeepClonePlan {
     }
 
     /** True when a setFields value is built from the source record's value. */
-    private static Boolean usesSource(String raw) {
+    private static Boolean usesSource(Schema.DescribeFieldResult fd, String raw) {
         String v = unquote(raw);
-        return v.contains('{value}') || Pattern.matches('[+-]\\d+d', v.toLowerCase());
+        return v.contains('{value}') || isOffset(fd.getSoapType(), v);
+    }
+
+    /** Preserve literal text such as "+1M". Only the original day syntax was reserved on every type. */
+    private static Boolean isOffset(Schema.SoapType kind, String value) {
+        String lower = value.toLowerCase();
+        return (kind == Schema.SoapType.DATE || kind == Schema.SoapType.DATETIME || lower.endsWith('d')) &&
+            OFFSET.matcher(lower).matches();
     }
 
     private static Boolean objectExists(String name) {
@@ -1885,7 +2295,7 @@ public with sharing class DeepClonePlan {
      * Turns the text of a setFields value into a field value.
      *   {value}   is replaced by the source record's value (text fields), e.g. "{value} (Copy)";
      *             [value] means the same
-     *   +30d -7d  on a date or date/time field moves the source value by that many days
+     *   +30d -2m +1y  moves a date or date/time by days, calendar months or calendar years
      *   today     on a date field
      *   null      empties the field
      */
@@ -1894,10 +2304,10 @@ public with sharing class DeepClonePlan {
         if (String.isBlank(v) || v.equalsIgnoreCase('null')) { return null; }
         Schema.SoapType st = fd.getSoapType();
 
-        if (Pattern.matches('[+-]\\d+d', v.toLowerCase())) {
-            Integer days = Integer.valueOf(v.toLowerCase().removeEnd('d').removeStart('+'));
-            if (st == Schema.SoapType.DATE) { return sourceValue == null ? null : ((Date) sourceValue).addDays(days); }
-            if (st == Schema.SoapType.DATETIME) { return sourceValue == null ? null : ((Datetime) sourceValue).addDays(days); }
+        if (isOffset(st, v)) {
+            if (st == Schema.SoapType.DATE || st == Schema.SoapType.DATETIME) {
+                return new DateShift(v.toLowerCase()).move(sourceValue);
+            }
             throw new PlanException('a shift like ' + v + ' only works on date and date/time fields');
         }
         if (v.contains('{value}')) {
@@ -2011,7 +2421,9 @@ public with sharing class DeepClonePlan {
         if (String.isNotBlank(q.excludeChildren)) { parts.add('leaves out ' + show(q.excludeChildren.trim())); }
         if (String.isNotBlank(q.clearFields)) { parts.add('does not copy the fields ' + show(q.clearFields.trim())); }
         Map<String, String> sets = parsePairs(q.setFields, 'setFields', skip);
-        for (String k : sets.keySet()) { parts.add('sets ' + show(k) + ' to ' + sets.get(k)); }
+        for (String k : sets.keySet()) {
+            parts.add(k == ALL_DATES ? 'shifts all copied dates by ' + sets.get(k) : 'sets ' + show(k) + ' to ' + sets.get(k));
+        }
         Map<String, String> filters = parsePairs(q.childFilters, 'childFilters', skip);
         for (String k : filters.keySet()) { parts.add('copies ' + show(k) + ' only where ' + filters.get(k)); }
         if (String.isNotBlank(q.acceptAutomation)) { parts.add('copies ' + show(q.acceptAutomation.trim()) + ' although automation makes records there'); }
@@ -2023,7 +2435,28 @@ public with sharing class DeepClonePlan {
     // ---------------------------------------------------------------------------------------
 
     public static String summary(Resolved r) {
+        // The levels of a list that is copied at all levels are one line.
+        Map<String, Integer> sums = new Map<String, Integer>();
+        Map<String, Integer> levels = new Map<String, Integer>();
+        Map<String, Integer> taken = new Map<String, Integer>();
+        Map<String, Integer> ofEmails = new Map<String, Integer>();
+        Map<String, Integer> unfit = new Map<String, Integer>();
         List<String> out = new List<String>();
+        List<String> missing = notCopied(r);
+        // Every list was looked at, whatever a condition leaves out of it.
+        Boolean allLists = missing.isEmpty();
+        for (Node n : r.nodes) {
+            String listPath = listOf(r, n);
+            String key = n.path.toLowerCase();
+            bump(sums, listPath, n.sourceIds.size());
+            if (!n.sourceIds.isEmpty()) { bump(levels, listPath, 1); }
+            if (r.takenCount.containsKey(key)) { bump(taken, listPath, r.takenCount.get(key)); }
+            if (r.emailTasks.containsKey(key)) { bump(ofEmails, listPath, r.emailTasks.get(key)); }
+            if (r.filteredOut.containsKey(key)) { bump(unfit, listPath, r.filteredOut.get(key)); }
+            if (n.filter != null) { addOnce(missing, 'the records that do not fit a condition, and what hangs only under them'); }
+        }
+        // A plan that cannot be used has no numbers worth a first line.
+        if (r.errors.isEmpty()) { out.add(headline(r, levels.size() - 1, missing)); }
         out.add('Source: ' + r.rootObject + (r.rootName != null ? ' "' + r.rootName + '"' : '') + ' (' + r.sourceId + ')');
         if (String.isNotBlank(r.request.template)) {
             Boolean isDefault = r.request.templateIsDefault == true;
@@ -2034,16 +2467,7 @@ public with sharing class DeepClonePlan {
         if (r.targetParentId != null) {
             out.add('The source record itself is NOT copied. Its children are copied into the existing record ' + r.targetParentId + '.');
         }
-        out.add('Records that will be created: ' + (r.total * r.copies) +
-            (r.copies > 1 ? ' (' + r.copies + ' copies of ' + r.total + ')' : ''));
-        // The levels of a list that is copied at all levels are one line.
-        Map<String, Integer> sums = new Map<String, Integer>();
-        Map<String, Integer> levels = new Map<String, Integer>();
-        for (Node n : r.nodes) {
-            String listPath = listOf(r, n);
-            sums.put(listPath, (sums.containsKey(listPath) ? sums.get(listPath) : 0) + n.sourceIds.size());
-            if (!n.sourceIds.isEmpty()) { levels.put(listPath, (levels.containsKey(listPath) ? levels.get(listPath) : 0) + 1); }
-        }
+        out.add(r.errors.isEmpty() ? 'What will be copied:' : 'Records found:');
         Set<String> shown = new Set<String>();
         for (Node n : r.nodes) {
             if (n.depth == 0) {
@@ -2053,10 +2477,38 @@ public with sharing class DeepClonePlan {
             String listPath = listOf(r, n);
             if (!shown.add(listPath)) { continue; }
             Integer levelCount = levels.containsKey(listPath) ? levels.get(listPath) : 0;
+            // With everything asked for, a list needs no word on why it is in the plan.
+            String tag = !n.byDefault ? (r.deepPaths.contains(listPath.toLowerCase()) ? ' [requested, all levels]' : ' [requested]') :
+                (r.everything ? '' : ' [included by default, can be left out]');
             out.add('- ' + show(listPath) + ' (' + n.objectName + '): ' + sums.get(listPath) + (levelCount > 1 ? ' in ' + levelCount + ' levels' : '') +
-                (n.byDefault ? ' [included by default, can be left out]' : (r.deepPaths.contains(listPath.toLowerCase()) ? ' [requested, all levels]' : ' [requested]')) +
-                (n.filter != null ? ' [filter: ' + n.filter + ']' : '') +
+                why(r, n, sums.get(listPath), taken.get(listPath), ofEmails.get(listPath)) + tag +
+                (n.filter == null ? '' : ' [filter: ' + n.filter +
+                    (unfit.containsKey(listPath) ? '; NOT copied because they do not fit: ' + unfit.get(listPath) : '') + ']') +
                 (n.accepted == true ? ' [copied although automation makes records here]' : ''));
+        }
+        if (!r.alsoReached.isEmpty()) {
+            out.add('A record that two lists lead to is copied once. These lists also lead to records the plan already has, and those are not copied a second time: ' +
+                shortList(r.alsoReached, 20) + '.');
+        }
+        List<String> leftToEmails = new List<String>();
+        for (Node n : r.nodes) {
+            String listPath = listOf(r, n);
+            if (ofEmails.containsKey(listPath) && sums.get(listPath) > 0) { addOnce(leftToEmails, show(listPath) + ' (' + ofEmails.get(listPath) + ')'); }
+        }
+        if (!leftToEmails.isEmpty()) {
+            out.add('Salesforce makes the task of a copied email itself. So the tasks of the copied emails, and what hangs under them, are not copied: ' +
+                shortList(leftToEmails, 20) + '.');
+        }
+        if (r.everything && allLists && r.errors.isEmpty()) {
+            // The kinds of record people ask about that turned up nowhere: said here, so that nobody has to guess.
+            List<String> none = new List<String>();
+            Set<String> found = new Set<String>();
+            if (!r.emailTasks.isEmpty()) { found.add('Task'); }
+            for (Node n : r.nodes) { if (!n.sourceIds.isEmpty()) { found.add(n.objectName); } }
+            for (String o : ASKED_ABOUT.keySet()) {
+                if (r.lookedFor.contains(o) && !found.contains(o)) { none.add(ASKED_ABOUT.get(o)); }
+            }
+            if (!none.isEmpty()) { out.add('Looked for at every level and found none: ' + String.join(none, ', ') + '.'); }
         }
 
         if (r.background) {
@@ -2067,14 +2519,30 @@ public with sharing class DeepClonePlan {
                 'and messages it has already sent, are not taken back.');
         }
 
+        if (r.stoppedBy != null) {
+            out.add('');
+            out.add('NOT copied, because the plan stops at ' + r.stoppedBy + ':');
+            for (String name : r.notReached) { out.add('- ' + name + ': holds records'); }
+            if (!r.notLookedBelow.isEmpty()) {
+                out.add('- Not looked at: what lies below ' + shortList(r.notLookedBelow, 25) + '. Whether records lie there is not known.');
+            }
+            out.add(r.stopAdvice);
+        }
         if (!r.available.isEmpty()) {
             out.add('');
-            out.add('Related records that exist but are NOT included (name the path in includeChildren to copy them):');
+            out.add(r.everything ? 'Related records that exist but are NOT copied, because the request leaves them out:' :
+                'Related records that exist but are NOT included (name the path in includeChildren to copy them):');
             for (String a : r.available) { out.add('- ' + a); }
+        }
+        if (!r.unchecked.isEmpty()) {
+            out.add('');
+            out.add('Related lists that could not be checked for records. They are NOT copied:');
+            for (String name : r.unchecked) { out.add('- ' + name); }
         }
 
         List<String> fieldLines = new List<String>();
         ruleLines(r, ROOT, info(r.rootObject), 'the record itself', fieldLines);
+        if (r.dateShift != null && r.errors.isEmpty()) { dateLines(r, fieldLines); }
         Map<String, Integer> perObject = new Map<String, Integer>();
         for (Node n : r.nodes) {
             if (n.depth == 0 && r.targetParentId != null) { continue; }
@@ -2143,6 +2611,149 @@ public with sharing class DeepClonePlan {
         return r.canonOf.containsKey(n.path) ? r.canonOf.get(n.path) : n.path;
     }
 
+    /**
+     * The first line of a plan: how much is copied, and how much is not and why. A reader who stops after
+     * one line must not take a part for the whole.
+     */
+    private static String headline(Resolved r, Integer lists, List<String> missing) {
+        Integer related = r.total - (r.targetParentId == null ? 1 : 0);
+        String line = some(r.total * r.copies, 'record') + ' will be created' + (r.copies > 1 ? ' (' + r.copies + ' copies of ' + r.total + ')' : '');
+        if (r.targetParentId != null) {
+            line += ', from ' + some(lists, 'related list') + ', in the existing record ' + r.targetParentId + '.';
+        } else if (related == 0) {
+            line += ': the record itself, and no related records.';
+        } else {
+            line += ': the record itself and ' + related + ' from ' + some(lists, 'related list') + '.';
+        }
+        // The request wanted something left out that is no list here: the plan is not what was asked for.
+        if (!r.unplaced.isEmpty()) {
+            line += ' Nothing was left out for "' + String.join(r.unplaced, '", "') + '": no list of this plan has that name.';
+        }
+        if (!missing.isEmpty()) { return line + ' NOT copied: ' + String.join(missing, '; ') + '. The lists are named below.'; }
+        if (r.everything) { return line + ' That is everything below the record, at every level: no other related list that can be copied holds records.'; }
+        // Below the level limit nobody looked for lists the plan does not want.
+        for (Node n : r.nodes) {
+            if (n.depth >= r.request.maxDepth && !n.sourceIds.isEmpty()) { return line; }
+        }
+        return line + ' No other related list that can be copied holds records.';
+    }
+
+    /** What the plan does not copy: each kind with its reason, and how many lists it is about. */
+    private static List<String> notCopied(Resolved r) {
+        List<String> out = new List<String>();
+        if (r.stoppedBy != null) { out.add(stopLine(r)); }
+        if (!r.available.isEmpty()) {
+            out.add(some(r.available.size(), 'list') + ' with records that ' + (r.everything ? 'the request leaves out' : 'this plan does not include'));
+        }
+        if (!r.below.isEmpty() || !r.belowUnknown.isEmpty()) {
+            out.add('what lies more than ' + r.request.maxDepth + ' levels below the record, the limit for one clone');
+        }
+        if (!r.blockedPaths.isEmpty()) { out.add(some(r.blockedPaths.size(), 'list') + ' that an admin rule never copies'); }
+        if (!r.hidden.isEmpty()) { out.add('records you do not have access to in ' + some(r.hidden.size(), 'list')); }
+        if (!r.unchecked.isEmpty() || r.unseenUnchecked > 0) { out.add('lists that could not be checked'); }
+        return out;
+    }
+
+    /** Where a plan of everything stopped, and what that leaves out. */
+    private static String stopLine(Resolved r) {
+        return 'the plan stops at ' + r.stoppedBy +
+            (r.notReached.isEmpty() ? '' : ', which leaves out ' + some(r.notReached.size(), 'list') + ' with records') +
+            (r.notLookedBelow.isEmpty() ? '' : ', and did not look below ' + r.notLookedBelow.size() + ' of its lists');
+    }
+
+    /** What people ask about a copy of everything, in their words. */
+    private static final Map<String, String> ASKED_ABOUT = new Map<String, String>{
+        'ContentDocumentLink' => 'files', 'Attachment' => 'attachments', 'Note' => 'notes',
+        'Task' => 'tasks', 'Event' => 'events', 'EmailMessage' => 'emails'
+    };
+
+    /**
+     * Why a list of the plan copies nothing: a zero without its reason gets one made up. A list that copies
+     * records carries its number and no more, so that the numbers of the lists add up to the total.
+     */
+    private static String why(Resolved r, Node n, Integer copied, Integer taken, Integer ofEmails) {
+        if (copied != 0) { return ''; }
+        List<String> reasons = new List<String>();
+        if (taken != null) { reasons.add(taken + ' already in the plan ' + takenWhere(r, n.path.toLowerCase())); }
+        if (ofEmails != null) {
+            reasons.add(ofEmails + (n.objectName == 'Task' ? ' are tasks of copied emails, and Salesforce makes the task of an email itself' :
+                ' hang under tasks of copied emails, which are not copied'));
+        }
+        if (reasons.isEmpty()) { reasons.add(n.filter != null ? 'no record fits the filter' : 'no records'); }
+        return ', nothing to copy: ' + String.join(reasons, '; ');
+    }
+
+    /** Where the plan has the records that a second list also leads to. */
+    private static String takenWhere(Resolved r, String key) {
+        String first = r.takenBy.get(key);
+        return first == null ? 'under another list' : (first == '' ? 'as the record itself' : 'under ' + show(first));
+    }
+
+    private static void addOnce(List<String> lines, String line) {
+        if (!lines.contains(line)) { lines.add(line); }
+    }
+
+    private static void bump(Map<String, Integer> counts, String key, Integer more) {
+        counts.put(key, (counts.containsKey(key) ? counts.get(key) : 0) + more);
+    }
+
+    /** "1 list", "3 lists" */
+    private static String some(Integer count, String noun) {
+        return count + ' ' + noun + (count == 1 ? '' : 's');
+    }
+
+    /** Show only populated dates when there is room to count them. A wide plan still names every
+     * eligible field, explicitly conditional on it having a value. No extra queries at run time. */
+    private static void dateLines(Resolved r, List<String> lines) {
+        Map<String, List<Id>> byScope = new Map<String, List<Id>>();
+        for (Node n : r.nodes) {
+            String scope = n.depth == 0 ? ROOT : n.objectName.toLowerCase();
+            if (!r.shiftFields.containsKey(scope) || r.shiftFields.get(scope).isEmpty()) { continue; }
+            if (!byScope.containsKey(scope)) { byScope.put(scope, new List<Id>()); }
+            byScope.get(scope).addAll(n.sourceIds);
+        }
+        List<String> changes = new List<String>();
+        for (String scope : byScope.keySet()) {
+            ObjInfo i = info(scope == ROOT ? r.rootObject : scope);
+            List<String> fields = new List<String>();
+            for (String f : r.shiftFields.get(scope)) { fields.add(i.settable.get(f).getName()); }
+            fields.sort();
+            List<Id> ids = byScope.get(scope);
+            Map<String, Integer> counts = populatedDates(i, fields, ids);
+            List<String> moved = new List<String>();
+            for (String f : fields) {
+                if (counts == null) { moved.add(f); }
+                else if (counts.containsKey(f)) { moved.add(f + ' (' + counts.get(f) + ')'); }
+            }
+            if (moved.isEmpty()) { continue; }
+            String who = i.name;
+            if (i.name == r.rootObject && r.targetParentId == null && byScope.containsKey(i.name.toLowerCase())) {
+                who += scope == ROOT ? ' (record itself)' : ' (children)';
+            }
+            changes.add(who + ' > ' + String.join(moved, ', ') + (counts == null ? ' (when populated, counts unavailable)' : ''));
+        }
+        changes.sort();
+        lines.add('- All dates ' + r.dateShift.label() + (changes.isEmpty() ?
+            ': no eligible dates have values to move.' :
+            ' on each copy, empty fields stay empty. ' + String.join(changes, '; ') + '.'));
+    }
+
+    private static Map<String, Integer> populatedDates(ObjInfo i, List<String> fields, List<Id> ids) {
+        if (Limits.getQueries() >= CHECK_BUDGET || cpuSpent() ||
+            Limits.getQueryRows() + ids.size() > Limits.getLimitQueryRows() - ROW_MARGIN) { return null; }
+        Map<String, Integer> counts = new Map<String, Integer>();
+        try {
+            for (SObject row : Database.queryWithBinds(
+                    'SELECT ' + String.join(fields, ', ') + ' FROM ' + i.name + ' WHERE Id IN :ids',
+                    new Map<String, Object>{ 'ids' => ids }, AccessLevel.USER_MODE)) {
+                for (String field : fields) { if (row.get(field) != null) { bump(counts, field, 1); } }
+            }
+        } catch (QueryException e) {
+            return null;
+        }
+        return counts;
+    }
+
     private static void ruleLines(Resolved r, String key, ObjInfo i, String who, List<String> lines) {
         Map<String, String> sets = r.setByObject.get(key);
         Set<String> clears = r.clearByObject.get(key);
@@ -2175,10 +2786,14 @@ public with sharing class DeepClonePlan {
     }
 
     private static String shortList(List<String> names) {
-        if (names.size() <= 8) { return String.join(names, ', '); }
+        return shortList(names, 8);
+    }
+
+    private static String shortList(List<String> names, Integer most) {
+        if (names.size() <= most) { return String.join(names, ', '); }
         List<String> firstOnes = new List<String>();
-        for (Integer i = 0; i < 8; i++) { firstOnes.add(names[i]); }
-        return String.join(firstOnes, ', ') + ' and ' + (names.size() - 8) + ' more';
+        for (Integer i = 0; i < most; i++) { firstOnes.add(names[i]); }
+        return String.join(firstOnes, ', ') + ' and ' + (names.size() - most) + ' more';
     }
 
     /** Active triggers and record-triggered flows per object in the plan. A fact, not a judgement. */
