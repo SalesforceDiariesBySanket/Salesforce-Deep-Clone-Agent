@@ -60,6 +60,7 @@ The close dates moved by a year, as asked: 31 Dec 2026 became 31 Dec 2027, and 2
 |---|---|
 | More related records | "with its contacts and cases" |
 | Records below those | "with its menus and their menu items" |
+| Every level of a list | "with all levels of its sub-cases" |
 | Only some of them | "only the open opportunities" |
 | Something left out | "without the contracts and contact roles" |
 | Everything, or nearly | "with everything except the cases" |
@@ -68,12 +69,17 @@ The close dates moved by a year, as asked: 31 Dec 2026 became 31 Dec 2027, and 2
 | A field changed or emptied | "set the stage to Prospecting", "leave the billing address empty" |
 | Several copies | "make 3 copies" |
 | Related records copied into an existing record | "copy the menus of this storefront into that one" |
+| No template, when your admin set a default one | "without a template" |
 
 "Everything" means the related lists of the record itself. Records further down are listed in the plan, and you can add them.
+
+"All levels" is for a list that goes on below its own records, such as sub-cases under cases. A plan goes 8 levels down. If there are records below that, the plan names the lists they are in and says that they are not copied.
 
 The plan also warns you about things that are easy to miss: won deals that would count as revenue twice, possible duplicates, files that are shared rather than copied, and records you don't have access to.
 
 Some records come along without asking, because they can't exist without their parent, such as contracts and opportunity products. The plan lists them, and you can leave them out.
+
+Sometimes saving the copy makes related records by itself: your own automation does, and so does Salesforce when it adds a contact role to an opportunity. Copying the original's records as well would double that list. So the copy stops, nothing is saved, and the agent asks what you want: leave that list out, or copy it in addition.
 
 ### Large records
 
@@ -113,6 +119,7 @@ A template saves the choices of a plan, so you don't have to type them again: wh
 - A plan made from a template is checked like any other plan. You still see it and say yes.
 - A plan also tells you which templates exist for that kind of record.
 - To rename or delete your own templates, open the **Clone Templates** tab.
+- An admin can make one template the **default** for its object, on the same tab. A copy that names no template then starts from it. The plan tells you, and you can say "without a template". More in the [reference](docs/REFERENCE.md#templates).
 
 ## Setup
 
@@ -163,6 +170,8 @@ sf org assign permset -o myorg --name Deep_Clone_User
 
 This gives access to you. For someone else, add `--on-behalf-of user@example.com`.
 
+Whoever chooses the [default templates](#templates) also needs `Deep_Clone_Admin`, assigned in the same way. That goes for a system administrator too.
+
 **6. Add it to Coworker** (optional)
 
 ```bash
@@ -207,10 +216,10 @@ It uses your newest account. To test another record, put its Id at the top of [s
 
 ### 2. Run the Apex tests
 
-135 tests, covering 93% of the code. They create their own data and leave nothing behind.
+171 tests, covering 93% of the code. They create their own data and leave nothing behind.
 
 ```bash
-sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --code-coverage --result-format human --wait 10
+sf apex run test -o myorg --class-names DeepClonePlanTest --class-names DeepClonePlanRefusalTest --class-names DeepCloneRunTest --class-names DeepCloneBackgroundTest --class-names DeepCloneStatusTest --class-names DeepCloneTemplateTest --class-names DeepCloneLevelsTest --class-names DeepCloneAutomationTest --class-names DeepCloneDefaultTemplateTest --code-coverage --result-format human --wait 10
 ```
 
 ### 3. Try to break it in the chat
@@ -298,6 +307,8 @@ More in the [reference](docs/REFERENCE.md#admin-rules).
 | "is not what the clone had just set" | Automation in your org changed a link of a copy right after it was set. The copy was removed again. Ask an admin to look at that automation, or ask for a plan that leaves that field empty |
 | "There is more than one clone template…" or "has 2 templates…" | Two templates for the same object have the same name. Rename or delete one on the **Clone Templates** tab |
 | "would be left out: … already copied through …" | A record can be reached through two lists and is copied once. Ask for the list under the path the message names |
+| "made 1 … record of its own in …, a list this plan copies" | Saving the copy created records in that list by itself. Nothing was copied. Tell the agent to leave that list out, or to copy it in addition |
+| "This plan covers more than 25 related lists" | Leave some lists out, or copy the record first and some of its lists into the copy in a second step |
 | The Deep Clone button opens Coworker without a plan | Check that the skill is in your My Skills (setup step 6) |
 | "You do not have access to some records…" | The copy would be incomplete. Ask someone with access to all of them to make it |
 | "Saving … failed" | Nothing was copied. Read the reason. The agent suggests a change to the plan |
@@ -307,7 +318,7 @@ More in the [reference](docs/REFERENCE.md#troubleshooting).
 
 ## Good to know
 
-- One copy can have up to 5,000 records and 3 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
+- One copy can have up to 5,000 records, 25 related lists and 8 levels of related records. You can [change this](docs/REFERENCE.md#change-the-limits).
 - People can copy only what they are allowed to see and create.
 - There is no undo button. Use the clean-up script above. If you copied related records **into an existing record**, that record was there before: delete only the copies.
 - The button opens Coworker through an address that Salesforce hasn't documented. It worked on 24 December 2026. If Salesforce changes it, the button may stop opening the plan, and typing the request still works. See the [reference](docs/REFERENCE.md#the-button).

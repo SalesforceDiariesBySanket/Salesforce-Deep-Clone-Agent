@@ -15,7 +15,8 @@
 #
 # THE CONTROLS, in three layers
 # ---------------------------------------------------------------------------
-# 1. Limits are literals in the preview call below: max_depth, max_records,
+# 1. Limits are literals in the preview call below: max_records and max_lists
+#    (how much one clone may copy), max_depth (a backstop: how far down it looks),
 #    background_above, the list of objects that may be cloned. What is never copied is not here: Apex
 #    reads it from the Clone Rule custom metadata, so this agent cannot change it.
 # 2. Turn gate: run_clone is not available in the turn that made a preview, so
@@ -37,6 +38,15 @@
 #
 # A template holds selections only (lists, field changes, filters). It has no
 # record, no limits and no admin rules, so it cannot widen any of the controls.
+# An admin can mark one template of an object as its default, on the Clone
+# Templates tab: a preview that names no template starts from it, and says so.
+# This agent has no tool for that, and it cannot change what a default holds
+# for a user who is not such an admin.
+#
+# Automation: before a list is copied under new records, Apex looks whether
+# Salesforce or the org's automation has already made records there. If so the
+# run stops, because copying on top would double the list. The user then leaves
+# the list out or accepts it (accept_automation), with a new preview.
 #
 # Reached three ways: directly in the Agentforce panel, from the Coworker agent
 # through delegate_to_agent (skill deep-clone-record), or from the Deep Clone
@@ -172,6 +182,9 @@ subagent deep_clone:
               related list of the record: "everything except cases" is include_children all with
               exclude_children Cases. Activities are two lists, Tasks and Events; "their"
               activities hang under that list: Contacts.Tasks, Contacts.Events.
+              A star after a list copies it at every level: Cases* is the sub-cases, their
+              sub-cases and so on. Use it when the user asks for the whole hierarchy or all
+              levels of a list that goes on below its own records.
               - exclude_children: paths to leave out. The word all leaves out every default.
               The ending of a name covers every list that ends with it: for "without contact
               roles" send ContactRoles, not a longer name you guess.
@@ -186,7 +199,12 @@ subagent deep_clone:
               - copies: 1 unless the user asked for more.
               - template: the name of a saved clone template, only when the user names one. Its
               selections are the start; what the user asks for besides goes in the other inputs
-              and wins over the template.
+              and wins over the template. Left empty, the preview starts from the default
+              template an admin set for the object, when there is one. Send the word none
+              when the user wants to clone without a template.
+              - accept_automation: empty, except after a run stopped because automation had
+              already made records in a list and the user chose to copy that list anyway:
+              then the path of that list.
               Leave an input empty when the request says nothing about it. Do not ask about
               optional inputs before the first preview: preview first, then discuss.
 
@@ -205,6 +223,15 @@ subagent deep_clone:
               admin rules to mention. Then ask ONE question: whether to confirm this plan or
               change it.
               When the preview names saved templates, name them and say that one can be used.
+              Only when the preview has a line that starts with "Template:" and says "the
+              default for", the plan started from the default template although the user
+              named none: say so, and that they can ask for the clone without a template.
+              Without that line no template was used, also when the preview names saved
+              templates or marks one of them as the default.
+              A warning that the plan stops at the level limit is never left out: name the
+              lists that hold records further down and say that those are NOT copied.
+              When a list that is not included has the same name as the list above it
+              (Cases > Cases), it goes on below its own records: offer to copy all its levels.
               When it says an earlier clone job has stopped, say so in one sentence after the
               plan, as something to know. Do not ask about it in the same message: confirming
               the plan does not continue that job.
@@ -294,6 +321,14 @@ subagent deep_clone:
               replace it, and only on a yes call it again with replaceExisting True.
               To show the templates, call {!@actions.list_templates}. To use one, preview with
               its name in template.
+              One template of an object can be its default: every clone of that object that
+              names no template starts from it. Only an admin sets that, on the Clone
+              Templates tab. You cannot, and you say so when asked.
+
+              LIMITS: one clone has three limits, set by an admin in this agent: how many
+              records it may create, how many related lists it may copy, and how many levels
+              down it looks. You are not given the numbers. The preview enforces them and
+              names the number when a plan reaches one. Asked about them, say that.
 
               Anything that is not about copying a record with its related records: say briefly
               what you do, and ask for the record to copy.
@@ -316,6 +351,11 @@ subagent deep_clone:
                   rule, propose ONE specific change to the plan that would get past it, for
                   example setting a status to its first value or clearing the field, and ask
                   the user whether to preview again with that change.
+                  If the error says that Salesforce or automation had already made records in
+                  a list, the plan itself was fine. Name that list and offer the two ways out
+                  in plain words: leave the list out, so the copy keeps what the automation
+                  makes, or copy the source's records in addition. Preview again with the one
+                  the user picks.
 
             if @variables.failed_runs >= 2:
                 | Two runs in a row have failed, so you stop here. Do not offer
@@ -376,8 +416,10 @@ subagent deep_clone:
                 with targetParent = ...
                 with copies = ...
                 with template = ...
-                with maxDepth = 3
+                with acceptAutomation = ...
+                with maxDepth = 8
                 with maxRecords = 5000
+                with maxLists = 25
                 with backgroundAbove = 500
                 with allowedObjects = "Account,Opportunity,Case,Storefront__c,Menu__c,Marketing_Event__c"
                 set @variables.job_number = @outputs.jobNumber
@@ -439,7 +481,7 @@ subagent deep_clone:
                     description: "Id (15 or 18 characters) or Lightning link of the record to clone."
                     is_required: True
                 includeChildren: string
-                    description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. Empty copies only the defaults."
+                    description: "Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. A star after a name (Cases*) copies that list at every level: the same list again below each of its records. Empty copies only the defaults."
                 excludeChildren: string
                     description: "Comma-separated child relationship paths to leave out. The ending of a name covers every list that ends with it, for example ContactRoles. The word all leaves out every default, so only the paths in includeChildren are copied."
                 clearFields: string
@@ -453,13 +495,17 @@ subagent deep_clone:
                 copies: number
                     description: "How many copies to make. 1 unless the user asked for more."
                 template: string
-                    description: "Name of a saved clone template for this object, only when the user named one. Its selections are used; what the other inputs say is added on top and wins."
+                    description: "Name of a saved clone template for this object, only when the user named one. Its selections are used; what the other inputs say is added on top and wins. Empty uses the default template an admin set for the object, if there is one. The word none uses no template."
+                acceptAutomation: string
+                    description: "Comma-separated child relationship paths that are copied although automation in this org already makes records in them when their parent is saved. Only after a run stopped for that reason and the user chose to copy the list anyway. Otherwise empty."
                 maxDepth: number
-                    description: "How many levels of children below the source record may be copied."
+                    description: "How many levels of children below the source record may be copied. A backstop: the plan says when it stops there."
                     is_required: True
                 maxRecords: number
                     description: "The most records one clone may create."
                     is_required: True
+                maxLists: number
+                    description: "The most related lists one clone may copy. Every level of a list that is copied at every level counts as one."
                 allowedObjects: string
                     description: "Comma-separated API names of the objects whose records may be deep cloned."
                     is_required: True

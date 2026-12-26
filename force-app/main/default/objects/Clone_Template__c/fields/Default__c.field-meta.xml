@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Default__c</fullName>
+    <defaultValue>false</defaultValue>
+    <description>When ticked, a deep clone of a record of this template's object starts from this template, unless the request names another template or asks for none. One default for each object: when two are ticked, none is used and the plan says so. Only a user with the Deep Clone Admin permission set can tick it, or replace what a default template holds.</description>
+    <inlineHelpText>A clone that names no template starts from this one. Tick it on one template for each object.</inlineHelpText>
+    <label>Default for its object</label>
+    <type>Checkbox</type>
+</CustomField>

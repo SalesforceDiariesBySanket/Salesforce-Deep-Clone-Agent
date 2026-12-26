@@ -3,9 +3,10 @@
  *
  * The summary it returns is the engine's own reading of the request, so what the user confirms
  * is what will run. The run action takes only the job number. A saved template can supply the
- * selections; the job keeps the result, not the name.
+ * selections: the one the request names, or else the default an admin set for the object. The job
+ * keeps the result, not the name.
  *
- * maxDepth, maxRecords, backgroundAbove and allowedObjects have no defaults here: the
+ * maxDepth, maxRecords, maxLists, backgroundAbove and allowedObjects have no defaults here: the
  * agent passes them as literals, so the limits live in one visible place (the agent script).
  */
 public with sharing class DeepClonePreview {
@@ -14,7 +15,7 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(required=true label='Source Record' description='Id (15 or 18 characters) or Lightning URL of the record to clone.')
         public String sourceRecord;
 
-        @InvocableVariable(label='Include Children' description='Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. Empty copies only the defaults.')
+        @InvocableVariable(label='Include Children' description='Comma-separated child relationship paths to copy in addition to the defaults, exactly as a preview lists them, for example: Contacts, Menus__r.Menu_Items__r. The word all copies every related list of the record that holds records. A star after a name (Cases*) copies that list at all levels: the same list again below each of its records. Empty copies only the defaults.')
         public String includeChildren;
 
         @InvocableVariable(label='Exclude Children' description='Comma-separated child relationship paths to leave out. The word all leaves out every default, so only the paths in Include Children are copied.')
@@ -35,8 +36,11 @@ public with sharing class DeepClonePreview {
         @InvocableVariable(label='Copies' description='How many copies to make. 1 when empty.')
         public Decimal copies;
 
-        @InvocableVariable(label='Template' description='Optional. Name of a saved clone template for this object. Its selections are used, and what the other inputs say is added on top and wins.')
+        @InvocableVariable(label='Template' description='Optional. Name of a saved clone template for this object. Its selections are used, and what the other inputs say is added on top and wins. Empty uses the default template an admin set for the object, if there is one. The word none uses no template.')
         public String template;
+
+        @InvocableVariable(label='Accept Automation' description='Optional. Comma-separated child relationship paths that are copied although automation in this org already makes records in them when their parent is saved. Without it, a run stops when it finds such records, because the list would be doubled.')
+        public String acceptAutomation;
 
         @InvocableVariable(required=true label='Max Depth' description='How many levels of children below the source record may be copied.')
         public Decimal maxDepth;
@@ -49,6 +53,9 @@ public with sharing class DeepClonePreview {
 
         @InvocableVariable(label='Background Above' description='A clone with more records than this runs in the background, in parts. Empty: everything runs in one go.')
         public Decimal backgroundAbove;
+
+        @InvocableVariable(label='Max Lists' description='The most related lists one clone may copy. Every level of a list that is copied at all levels counts as one. Empty: only the Salesforce limits hold.')
+        public Decimal maxLists;
     }
 
     public class Response {
@@ -99,12 +106,14 @@ public with sharing class DeepClonePreview {
         p.maxRecords = Math.min(p.maxRecords, DeepCloneBackground.MAX_RECORDS);
         p.allowedObjects = q.allowedObjects;
         p.backgroundAbove = q.backgroundAbove == null ? null : q.backgroundAbove.intValue();
-        if (String.isNotBlank(q.template)) {
-            String problem = DeepCloneTemplate.apply(p, q.template);
-            if (problem != null) {
-                resp.summary = 'This plan cannot be used. Nothing was saved.\n- ' + problem;
-                return resp;
-            }
+        p.maxLists = q.maxLists == null ? null : q.maxLists.intValue();
+        p.acceptAutomation = q.acceptAutomation;
+        // The template the request names, or else the default an admin set for the object. "none": no template.
+        String named = q.template == null ? '' : q.template.trim();
+        String problem = named == '' ? DeepCloneTemplate.applyDefault(p) : (named.equalsIgnoreCase('none') ? null : DeepCloneTemplate.apply(p, named));
+        if (problem != null) {
+            resp.summary = 'This plan cannot be used. Nothing was saved.\n- ' + problem + defaultHint(p);
+            return resp;
         }
         DeepClonePlan.loadRules(p);
 
@@ -117,7 +126,7 @@ public with sharing class DeepClonePreview {
         }
         if (r.errors.isEmpty() && r.background && !DeepCloneBackground.fits(r)) { r.errors.add(DeepCloneBackground.TOO_LARGE); }
         if (!r.errors.isEmpty()) {
-            resp.summary = 'This plan cannot be used. Nothing was saved.\n- ' + String.join(r.errors, '\n- ');
+            resp.summary = 'This plan cannot be used. Nothing was saved.\n- ' + String.join(r.errors, '\n- ') + defaultHint(p);
             if (r.nodes.size() > 1 || !r.available.isEmpty()) {
                 resp.summary += '\n\nWhat was found so far:\n' + DeepClonePlan.summary(r);
             }
@@ -145,6 +154,12 @@ public with sharing class DeepClonePreview {
             '\n\nTo copy: the user confirms, then run clone job ' + job.Name + '.' +
             (String.isBlank(p.template) ? DeepCloneTemplate.namesFor(r.rootObject) : '') + stoppedJobs();
         return resp;
+    }
+
+    /** A user who named no template must hear that one was used, when the plan it led to is refused. */
+    private static String defaultHint(DeepClonePlan.Request p) {
+        return p.templateIsDefault != true ? '' : '\n- The default clone template "' + p.template +
+            '", set by an admin, is part of this request although the request did not name it. If it is the reason, ask for the clone without a template.';
     }
 
     /**

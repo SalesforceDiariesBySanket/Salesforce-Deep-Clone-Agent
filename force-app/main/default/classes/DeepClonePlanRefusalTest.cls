@@ -45,6 +45,14 @@ private class DeepClonePlanRefusalTest {
     }
 
     @isTest
+    static void shouldRefuse_WhenThePlanHasMoreListsThanAllowed() {
+        DeepClonePreview.Request q = plan();
+        q.includeChildren = 'Contacts, Opportunities, Cases';
+        q.maxLists = 2;
+        assertRefused(q, 'This plan covers more than 2 related lists, the limit for one clone. Leave some out');
+    }
+
+    @isTest
     static void shouldRefuse_WhenTargetIsNotAnId() {
         DeepClonePreview.Request q = plan();
         q.targetParent = 'the other account';

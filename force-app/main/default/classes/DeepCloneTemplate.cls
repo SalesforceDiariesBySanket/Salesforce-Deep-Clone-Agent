@@ -8,6 +8,9 @@
  *   save: stores the selections of a plan the user previewed, under a name.
  *   list: the templates the user can see, with what each one holds.
  * A preview that names a template calls apply(): the template's selections, with the request on top.
+ * A preview that names none calls applyDefault(): the same, with the template an admin marked as the
+ * default for the object (Default__c). Only a user who may edit that field can tick it, or replace what
+ * a default template holds. The agent itself cannot make a template the default.
  *
  * Templates are read and written here in system mode: access to this class, which comes with the Deep
  * Clone User permission set, is the gate. Their content only ever comes from a plan the engine has
@@ -71,6 +74,11 @@ public with sharing class DeepCloneTemplate {
             resp.message = 'Nothing was saved. Give the template a name of up to 80 characters.';
             return;
         }
+        // In a clone request the word none asks for no template, so a template of that name could never be asked for.
+        if (name.equalsIgnoreCase('none')) {
+            resp.message = 'Nothing was saved. A template cannot be called "' + name + '": in a clone request that word asks for no template. Ask the user for another name.';
+            return;
+        }
         String num = DeepCloneRun.normalise(q.jobNumber);
         Id me = UserInfo.getUserId();
         List<Clone_Job__c> jobs = [SELECT Name, Plan__c, Source_Object__c FROM Clone_Job__c WHERE Name = :num AND CreatedById = :me WITH SYSTEM_MODE LIMIT 1];
@@ -86,6 +94,7 @@ public with sharing class DeepCloneTemplate {
         tpl.clearFields = p.clearFields;
         tpl.setFields = p.setFields;
         tpl.childFilters = p.childFilters;
+        tpl.acceptAutomation = String.isBlank(p.acceptAutomation) ? null : p.acceptAutomation;
         String holds = DeepClonePlan.selections(tpl);
         if (holds == null) {
             resp.message = 'Nothing was saved. The plan of ' + jobs[0].Name + ' copies only what is copied by default, so there is nothing to keep in a template.';
@@ -96,7 +105,7 @@ public with sharing class DeepCloneTemplate {
         Clone_Template__c mine;
         Clone_Template__c other;
         Integer owned = 0;
-        for (Clone_Template__c t : [SELECT Id, OwnerId, Owner.Name FROM Clone_Template__c WHERE Name = :name AND Object__c = :objectName
+        for (Clone_Template__c t : [SELECT Id, OwnerId, Owner.Name, Default__c FROM Clone_Template__c WHERE Name = :name AND Object__c = :objectName
                                     WITH SYSTEM_MODE ORDER BY LastModifiedDate DESC]) {
             if (t.OwnerId == me) { owned++; }
             if (t.OwnerId == me && mine == null) { mine = t; }
@@ -112,8 +121,15 @@ public with sharing class DeepCloneTemplate {
             resp.message = 'Nothing was saved. A template "' + name + '" for ' + objectName + ' already exists and belongs to ' + other.Owner.Name + '. Ask the user for another name.';
             return;
         }
+        // Every clone of the object that names no template starts from the default one. What it holds is the admin's to decide.
+        if (mine != null && mine.Default__c && !mayChangeDefaults()) {
+            resp.message = 'Nothing was saved. "' + name + '" is the default clone template for ' + objectName +
+                ', set by an admin, and only an admin can change what it holds. Ask the user for another name.';
+            return;
+        }
         if (mine != null && q.replaceExisting != true) {
             resp.message = 'Nothing was saved. The user already has a template "' + name + '" for ' + objectName +
+                (mine.Default__c ? ', and it is the default for ' + objectName + ' records: every clone that names no template starts from it. Say that when you ask' : '') +
                 '. Ask whether to replace it. Only if they agree, save again with replaceExisting true.';
             return;
         }
@@ -129,6 +145,7 @@ public with sharing class DeepCloneTemplate {
         }
         resp.ok = true;
         resp.message = 'Template "' + name + '" for ' + objectName + ' was ' + (mine == null ? 'saved' : 'replaced') + '. It ' + holds + '.' +
+            (mine != null && mine.Default__c ? ' It is the default for ' + objectName + ' records: every clone that names no template now starts from it.' : '') +
             (String.isBlank(p.targetParent) ? '' : ' The record the children were copied into is not part of a template.') +
             '\nEveryone who can use the Deep Clone Agent can see and use this template, with the field values and filters in it.' +
             '\nTo use it, name it when cloning a ' + objectName + ' record. Its owner can rename or delete it on the Clone Templates tab.';
@@ -140,13 +157,14 @@ public with sharing class DeepCloneTemplate {
         if (recordId != null) { objectName = recordId.getSObjectType().getDescribe().getName(); }
         List<String> lines = new List<String>();
         List<Clone_Template__c> found = Database.queryWithBinds(
-            'SELECT Name, Object__c, Description__c, Plan__c, Owner.Name FROM Clone_Template__c' +
+            'SELECT Name, Object__c, Description__c, Plan__c, Default__c, Owner.Name FROM Clone_Template__c' +
             (objectName == null ? '' : ' WHERE Object__c = :objectName') + ' ORDER BY Object__c, Name LIMIT 50',
             new Map<String, Object>{ 'objectName' => objectName }, AccessLevel.SYSTEM_MODE);
         for (Clone_Template__c t : found) {
             DeepClonePlan.Request tpl = read(t);
             String holds = tpl == null ? null : DeepClonePlan.selections(tpl);
-            lines.add('- "' + t.Name + '" for ' + t.Object__c + ', by ' + t.Owner.Name + (String.isBlank(t.Description__c) ? '' : ' (' + t.Description__c + ')') +
+            lines.add('- "' + t.Name + '" for ' + t.Object__c + (t.Default__c ? ' (the default: used when a clone names no template)' : '') +
+                ', by ' + t.Owner.Name + (String.isBlank(t.Description__c) ? '' : ' (' + t.Description__c + ')') +
                 ': ' + (holds == null ? 'cannot be read; save it again from a previewed plan' : holds));
         }
         resp.ok = true;
@@ -195,11 +213,48 @@ public with sharing class DeepCloneTemplate {
         return errors.isEmpty() ? null : String.join(errors, '\n- ');
     }
 
+    /**
+     * For a preview that names no template: the default an admin set for the object. Returns what is wrong
+     * with its text or with the request's, or null. Two defaults for one object, or one that cannot be
+     * read, are not used: nobody asked for them, so they do not stop the clone, and the plan says so.
+     */
+    public static String applyDefault(DeepClonePlan.Request p) {
+        Id sourceId = DeepClonePlan.findId(p.sourceRecord);
+        if (sourceId == null) { return null; }
+        String objectName = sourceId.getSObjectType().getDescribe().getName();
+        List<Clone_Template__c> defaults = [SELECT Name, Plan__c FROM Clone_Template__c WHERE Object__c = :objectName AND Default__c = true
+                                            WITH SYSTEM_MODE ORDER BY Name LIMIT 5];
+        if (defaults.isEmpty()) { return null; }
+        if (defaults.size() > 1) {
+            List<String> names = new List<String>();
+            for (Clone_Template__c t : defaults) { names.add('"' + t.Name + '"'); }
+            p.templateNote = 'More than one clone template is marked as the default for ' + objectName + ' (' + String.join(names, ', ') +
+                '), so none was used. An admin has to untick Default on all but one, on the Clone Templates tab.';
+            return null;
+        }
+        DeepClonePlan.Request tpl = read(defaults[0]);
+        if (tpl == null) {
+            p.templateNote = 'The default clone template "' + defaults[0].Name + '" for ' + objectName +
+                ' cannot be read, so it was not used. An admin has to save it again from a previewed plan.';
+            return null;
+        }
+        List<String> errors = DeepClonePlan.applyTemplate(p, tpl);
+        p.template = defaults[0].Name;
+        p.templateIsDefault = true;
+        return errors.isEmpty() ? null : String.join(errors, '\n- ');
+    }
+
+    /** Whether this user may decide what a clone starts from when it names no template: the field permission says so. */
+    @TestVisible
+    private static Boolean mayChangeDefaults() {
+        return Schema.sObjectType.Clone_Template__c.fields.Default__c.isUpdateable();
+    }
+
     /** For a preview that used no template: the templates there are for this object, so the user learns of them. */
     public static String namesFor(String objectName) {
         List<String> names = new List<String>();
-        for (Clone_Template__c t : [SELECT Name FROM Clone_Template__c WHERE Object__c = :objectName WITH SYSTEM_MODE ORDER BY Name LIMIT 20]) {
-            String name = '"' + t.Name + '"';
+        for (Clone_Template__c t : [SELECT Name, Default__c FROM Clone_Template__c WHERE Object__c = :objectName WITH SYSTEM_MODE ORDER BY Name LIMIT 20]) {
+            String name = '"' + t.Name + '"' + (t.Default__c ? ' (the default)' : '');
             if (!names.contains(name) && names.size() < 10) { names.add(name); }
         }
         return names.isEmpty() ? '' : '\n\nSaved templates for ' + objectName + ': ' + String.join(names, ', ') +

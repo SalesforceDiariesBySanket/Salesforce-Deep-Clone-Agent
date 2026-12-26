@@ -25,6 +25,11 @@
  * Two things are checked before a clone says it is done, because automation, or in the background a person,
  * can change the copies while the clone works: a lookup the clone set afterwards is read back, and the
  * records it made are counted. A link that was changed again, or a copy that is gone, makes the clone fail.
+ *
+ * One thing is checked before a list is copied: that it is still empty under the new records. Saving a
+ * record can make its children too (a trigger or a flow, a default team, the schedule of a product), and
+ * copying the source's children on top would double them without a word. So the clone stops and says which
+ * list it was, unless the plan accepts that for the list (acceptAutomation). See requireEmptyList.
  */
 public with sharing class DeepCloneEngine {
 
@@ -112,6 +117,9 @@ public with sharing class DeepCloneEngine {
         'quotelineitem' => new Set<String>{ 'totalprice' }
     };
 
+    /** How many records of automation the clone counts before it says "more than". */
+    private static final Integer MOST_FOUND = 1000;
+
     private static Set<Id> checkedOwners = new Set<Id>();
     private static Set<Id> inactiveOwners = new Set<Id>();
 
@@ -123,7 +131,7 @@ public with sharing class DeepCloneEngine {
         Context ctx = new Context(r);
         for (DeepClonePlan.Node n : r.nodes) {
             if (n.sourceIds.isEmpty() || (n.depth == 0 && r.targetParentId != null)) { continue; }
-            if (Limits.getQueries() >= Limits.getLimitQueries() - 2) {
+            if (Limits.getQueries() >= Limits.getLimitQueries() - 3) {
                 throw new CloneException('The clone, together with the automation it started, reached the Salesforce query limit.');
             }
             List<Unit> units = new List<Unit>();
@@ -219,6 +227,7 @@ public with sharing class DeepCloneEngine {
         Result res = ctx.res;
         DeepClonePlan.ObjInfo info = DeepClonePlan.info(n.objectName);
         requireParentField(n, info);
+        requireEmptyList(ctx, n, units, info);
         String key = n.objectName.toLowerCase();
         Rules rules = rulesFor(r, n, info);
         Set<String> clears = rules.clears;
@@ -329,6 +338,55 @@ public with sharing class DeepCloneEngine {
             res.objectOrder.add(n.objectName);
         }
         res.counts.put(n.objectName, res.counts.get(n.objectName) + fresh.size());
+    }
+
+    /**
+     * Before a list is copied under new records, it must still be empty there. What Salesforce or the org's
+     * automation made in it when the parents were saved would otherwise be doubled: the automation's records
+     * and the copies of the source's.
+     *
+     * Not counted: what this clone made itself (the copies of an earlier part, or of another path of the
+     * plan that leads to the same parents), the rows the plan never copies (a contact's own link to its
+     * account, the contact of a person account), and what hangs under the existing record that children are
+     * copied into. Counted without sharing: whether a record exists does not depend on who may see it.
+     *
+     * Only what exists at this moment can be seen. Automation that makes its records later, after the
+     * transaction, is not caught.
+     */
+    private static void requireEmptyList(Context ctx, DeepClonePlan.Node n, List<Unit> units, DeepClonePlan.ObjInfo info) {
+        if (n.depth == 0 || n.accepted == true) { return; }
+        DeepClonePlan.Resolved r = ctx.r;
+        Set<Id> parents = new Set<Id>();
+        for (Unit u : units) {
+            Id parent = ctx.idMaps[u.copy].get(r.parentOf.get(u.sourceId));
+            if (parent != null && parent != r.targetParentId) { parents.add(parent); }
+        }
+        if (parents.isEmpty()) { return; }
+        Set<Id> ours = new Set<Id>();
+        Set<Id> emails = new Set<Id>();
+        for (Map<Id, Id> made : ctx.idMaps) {
+            for (Id copyId : made.values()) {
+                Schema.SObjectType t = copyId.getSObjectType();
+                if (t == info.token) { ours.add(copyId); }
+                if (t == EmailMessage.SObjectType) { emails.add(copyId); }
+            }
+        }
+        Counter counter = new Counter();
+        Integer found;
+        try {
+            // Salesforce makes the task of a copied email by itself, and the plan left the source's task out for it.
+            if (n.objectName == 'Task' && !emails.isEmpty()) { ours.addAll(counter.tasksOf(emails)); }
+            found = counter.others(n, parents, ours, DeepClonePlan.quirkFilter(n.objectName, info));
+        } catch (QueryException e) {
+            ctx.warnOnce('automation.' + n.path, 'Whether automation had already made records in ' + label(n) + ' could not be checked: ' + e.getMessage());
+            return;
+        }
+        if (found == 0) { return; }
+        throw new CloneException('When the new records were saved, Salesforce or the automation in this org made ' +
+            (found > MOST_FOUND ? 'more than ' + MOST_FOUND : String.valueOf(found)) + ' ' + n.objectName + (found == 1 ? ' record' : ' records') +
+            ' of its own in "' + label(n) + '", a list this plan copies. Copying the list on top would double it, so the clone stopped. ' +
+            'Preview again and either leave "' + label(n) + '" out, so that the copy keeps what the automation makes, ' +
+            'or name it in acceptAutomation to copy the source records in addition.');
     }
 
     /** The fields of this level that an admin rule leaves out and that Salesforce could fill in again. */
@@ -562,6 +620,19 @@ public with sharing class DeepCloneEngine {
         private Integer count(String objectName, List<Id> ids) {
             return Database.countQueryWithBinds('SELECT COUNT() FROM ' + objectName + ' WHERE Id IN :ids',
                 new Map<String, Object>{ 'ids' => ids }, AccessLevel.SYSTEM_MODE);
+        }
+
+        /** The records of a list under these parents that this clone did not make. Counts up to MOST_FOUND and one more. */
+        private Integer others(DeepClonePlan.Node n, Set<Id> parents, Set<Id> ours, String quirk) {
+            return Database.countQueryWithBinds('SELECT COUNT() FROM ' + n.objectName + ' WHERE ' + n.parentField + ' IN :parents' +
+                (ours.isEmpty() ? '' : ' AND Id NOT IN :ours') + (quirk == null ? '' : ' AND ' + quirk) + ' LIMIT ' + (MOST_FOUND + 1),
+                new Map<String, Object>{ 'parents' => parents, 'ours' => ours }, AccessLevel.SYSTEM_MODE);
+        }
+
+        private Set<Id> tasksOf(Set<Id> emails) {
+            Set<Id> out = new Set<Id>();
+            for (EmailMessage m : [SELECT ActivityId FROM EmailMessage WHERE Id IN :emails AND ActivityId != null WITH SYSTEM_MODE]) { out.add(m.ActivityId); }
+            return out;
         }
     }
 

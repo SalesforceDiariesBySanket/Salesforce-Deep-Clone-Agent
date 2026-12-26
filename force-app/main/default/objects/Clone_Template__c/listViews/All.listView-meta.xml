@@ -3,6 +3,7 @@
     <fullName>All</fullName>
     <columns>NAME</columns>
     <columns>Object__c</columns>
+    <columns>Default__c</columns>
     <columns>Description__c</columns>
     <columns>OWNER.ALIAS</columns>
     <columns>LAST_UPDATE</columns>

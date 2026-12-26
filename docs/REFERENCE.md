@@ -21,10 +21,11 @@ The details behind the [README](../README.md). For the design itself, see the [a
 | All or nothing | Up to 500 records, any save error rolls back the whole clone. A larger clone deletes the records it made if it can't finish, and says so if one of them is left. |
 | Done means checked | Before a clone says done, the records it made are counted. If one is missing, because someone or some automation deleted it, the clone fails and the rest is taken back. |
 | Links are read back | A link that the clone sets after a record was saved is read again. If automation changed it, the clone fails and names the field. |
+| Automation's records are not doubled | Before a related list is copied under new records, the clone checks that the list is still empty there. If Salesforce or your automation has already made records in it, the clone stops, saves nothing, and asks what you want. |
 | Your access only | You can copy only what you can read and create. |
 | Admin rules | Objects and fields with a Clone Rule are never copied, whoever asks. |
-| Limits | 3 levels of children, 5,000 records, and only the objects on a list. |
-| Templates add nothing | A template holds choices only. It can't change a limit, a rule or anyone's access. |
+| Limits | 5,000 records, 25 related lists, 8 levels of children, and only the objects on a list. A plan over the first two is refused and names the number. At the level limit the plan stops and names the lists that hold records further down. |
+| Templates add nothing | A template holds choices only. It can't change a limit, a rule or anyone's access. That goes for the default template an admin sets, too. |
 
 ## What is copied
 
@@ -34,6 +35,10 @@ The details behind the [README](../README.md). For the design itself, see the [a
 
 **A condition includes the list:** "only the open opportunities" copies those opportunities. You don't have to ask for the list separately.
 
+**All levels of a list:** some lists go on below their own records: sub-cases under cases, child accounts under accounts. Ask for "all levels" and the plan copies that list again below each of its records, as deep as the records go. The plan shows it as one line, such as `Cases (Case): 9 in 8 levels`. What you say about the list holds at every level, for example a condition, or the tasks of every sub-case. Written by hand it is a star after the name: `Cases*`.
+
+**Where it stops:** a plan goes 8 levels below the record. If lists hold records further down, the plan names those lists and says that their records are not copied. Nothing is left out without a word.
+
 **Reached through two lists:** a record that two lists lead to is copied once, through the first list. A case, for example, can hang under the account and under one of its contacts. If you ask for a list below such a record through the second list, the preview names the path to use instead.
 
 **Links between copies:** a field that points at another copied record points at its copy. There is one exception: a field that must be filled when a record is created and can't be changed later. Such records are copied after the records they point at. Where that isn't possible, the preview warns that the copies keep pointing at the original.
@@ -41,6 +46,8 @@ The details behind the [README](../README.md). For the design itself, see the [a
 In a background clone, a link is set together with the record when its target has been copied by then. A link whose target is copied later waits. The job keeps track of which copies wait for which link. At the end it sets exactly those, from the source record as it is then, and replaces whatever was put into the field of the copy in the meantime. If the source has lost the link by then, the field of the copy is emptied. A copy that isn't waiting is not touched again.
 
 Every link that is set, or emptied, after its record was saved is read back. A clone never finishes with such a link different from what it set: if the link can't be set, or isn't so afterwards, the clone is undone.
+
+**When automation makes the same records:** saving a record can create its children by itself. Salesforce adds a primary contact role to an opportunity that is given a contact, and a trigger or a flow can add anything. Copying the source's records on top would double that list. So before the clone copies a list under new records, it checks that the list is still empty there. If it isn't, the clone stops and nothing is saved. The agent then offers two ways out: leave the list out, so the copy keeps what the automation makes, or copy the source's records in addition. A plan that copies a list in addition says so on that line.
 
 **Files are shared:** a copy shows the same files as the original. Changing a file changes it in both places.
 
@@ -50,17 +57,20 @@ Every link that is set, or emptied, after its record was saved is read back. A c
 
 ## Templates
 
-A template is a **Clone Template** record. It keeps five things from a plan: the related lists to copy, the lists to leave out, the fields to empty, the fields to change, and the filters.
+A template is a **Clone Template** record. It keeps the choices of a plan: the related lists to copy (also "all levels" of a list), the lists to leave out, the fields to empty, the fields to change, the filters, and the lists that are copied although automation fills them.
 
 - **What it doesn't keep:** the record, the number of copies, a target record, the limits and the admin rules. A plan made from a template can never copy more than the same request typed by hand.
 - **One object:** a template saved from an account plan is for accounts.
 - **Saving:** only from a plan you previewed, and only when you ask. A plan that copies only the defaults has nothing to save. A plan that was itself made with a template is saved as what it does. A value of that template which your request replaced is not kept. A value your request added is kept, also when it sits inside an address that the template leaves empty.
-- **Names:** you can't use a name that someone else uses for the same object. If you already have a template of that name, the agent asks before it replaces it. The agent keeps names apart, not the database: if two templates end up with one name, for example after a rename on the tab, the agent uses your own one, or refuses and names the owners. If you have two of that name yourself, neither is used and neither is replaced until you rename or delete one.
+- **Names:** a template can't be called "none", because in a request that word asks for no template. You can't use a name that someone else uses for the same object. If you already have a template of that name, the agent asks before it replaces it. The agent keeps names apart, not the database: if two templates end up with one name, for example after a rename on the tab, the agent uses your own one, or refuses and names the owners. If you have two of that name yourself, neither is used and neither is replaced until you rename or delete one.
 - **Using:** name the template in your request. What you ask for on top wins:
   - a list you leave out stays out, even if the template copies it;
   - a list you ask for is copied, even if the template leaves it out;
   - a value you set replaces the template's value for that field, however each one is written: `Name`, `Account.Name` and the path of a list can all mean the same field.
-- **The plan says so:** a plan made from a template names it. A plan made without one names the templates that exist for that object.
+- **The plan says so:** a plan made from a template names it. A plan made without one names the templates that exist for that object and marks the default.
+- **A default for an object:** an admin can tick **Default for its object** on one template of each object, on the **Clone Templates** tab. Every clone of that object that names no template then starts from it: from the button, in Coworker and in the panel. The plan says that it did, and that you can ask for the clone "without a template". What you ask for on top still wins.
+- **Who can set a default:** only users with the `Deep_Clone_Admin` permission set. That includes system administrators: without the permission set they can't tick the box either. These users can also change or delete any template. Everyone else can't replace a template that is the default, not even their own. The agent can't set or remove a default.
+- **Two defaults:** if two templates of one object are ticked, none is used, and the plan says so. The same goes for a default that can't be read. Neither stops a clone.
 - **Who can use it:** everyone with the `Deep_Clone_User` permission set sees and uses every template, with the field values and filters in it. The agent says so when it saves one, and asks first when a value looks as if it belongs to one person or one record. Only its owner, or an admin, can rename or delete it, on the **Clone Templates** tab.
 - **Later changes:** a plan keeps what the template said when the plan was made. Changing or deleting the template afterwards doesn't change that plan.
 
@@ -82,13 +92,16 @@ The limits are plain values in [Deep_Clone_Agent.agent](../force-app/main/defaul
 | Value | Now | Meaning |
 |---|---|---|
 | `allowedObjects` | 6 objects | Objects you can start a clone from |
-| `maxDepth` | 3 | Levels of children below the record |
+| `maxDepth` | 8 | Levels of children below the record. A backstop: the plan says when it stops there and which lists go on |
 | `maxRecords` | 5000 | Most records one clone may create. More than 5,000 isn't possible |
+| `maxLists` | 25 | Most related lists one clone may copy. Each level of a list that is copied at all levels counts as one |
 | `backgroundAbove` | 500 | A clone with more records than this runs in the background |
 | `draftValidMinutes` | 60 | How long a preview stays valid |
 | `minReadSeconds` | 15 | Shortest time between a preview and its run |
 
 A plan that was previewed before you changed a limit keeps the old value for the hour it stays valid.
+
+Raising `maxLists` above 25 helps little. A plan is worked out while you wait, in one Salesforce transaction. In the test, a plan with 25 lists used 80 of the 85 queries a plan may use. A much wider plan is refused as "too many related lists and records to work out in one go". Clone in two steps instead.
 
 ## Admin rules
 
@@ -156,6 +169,12 @@ The undo deletes only records the job itself created, newest first, also when yo
 - **At most 5,000 records per clone.** A plan with very many related lists can be refused below that number, because the list of its records has to fit on the job.
 - **The plan is worked out while you wait.** A record with very many related lists or very large ones can be too much for that. The preview then asks you to leave something out or to clone in two steps.
 - **The hidden-records warning is a help, not a guarantee.** It covers the related lists in the plan. It says that something is hidden, never which records or how many. When a plan is too wide to check a list, the preview says which.
+- **A wide plan checks less.** A plan with many related lists has no room left to check each list for records you can't see. In the test with 25 lists, almost none could be checked. The plan names up to five lists it didn't check and counts the rest. The section with related records that are not included can be short or missing.
+- **The automation check sees only what exists at that moment.** It looks right before a list is copied. Automation that makes its records later, in a queued job or a scheduled flow, isn't caught, and that list can end up doubled.
+- **Records that Salesforce makes itself count as automation.** A primary contact role, a default team or a product schedule stops the clone in the same way, and you choose in the same way. In an org with Shared Activities, copied events with invitees may do the same. That wasn't tested, because the test org doesn't have Shared Activities.
+- **The level limit names lists, not numbers.** The plan says which lists hold records below level 8, not how many records or how many more levels.
+- **A default template reaches everyone.** It applies to every clone of that object that names no template, from every way in. People who don't read the plan get what the admin chose.
+- **Nothing here is specific to CPQ.** Rules for a CPQ package, such as fields that must not be copied or its trigger switch, need an org that has the package.
 - **A stopped background clone waits for its user.** There is no scheduled job that restarts it. An admin can watch the **Needs attention** view.
 - **The Apex tests need** the Contract and Order objects and can fail in an org with its own required fields or validation rules on accounts, contacts, opportunities, cases, contracts or orders. If that happens, add the missing values in `DeepCloneTestData`.
 - **The 15-second rule is a time check, not proof of a yes.** The yes itself is read by the AI. If a calling agent waits longer and wrongly says you confirmed, only its instructions stop it.
@@ -197,6 +216,13 @@ The undo deletes only records the job itself created, newest first, also when yo
 | "would be left out: … already copied through …" | The records are reached through two lists and copied once. Ask for the list under the path the message names. |
 | "This plan covers too many related lists and records to work out in one go" | Leave some lists out, or copy the record first and its largest lists into the copy in a second step. |
 | "There is no clone template …" | The message lists the templates for that object. Use one of those names, or save a new template from a plan. |
+| "made 1 … record of its own in …, a list this plan copies" | Saving the copy made records in that list by itself, so copying the list as well would double it. Nothing was saved. Tell the agent to leave the list out, or to copy it in addition. |
+| "This plan covers more than 25 related lists" | Leave some lists out, or copy the record first and some of its lists into the copy in a second step. See [change the limits](#change-the-limits). |
+| "This plan stops 8 levels below the record" | The lists it names hold records further down, and those are not copied. If you need them, an admin can raise `maxDepth`. |
+| "was asked for at all levels, but … records have no list of that name below them" | "All levels" only does something for a list that goes on below its own records, such as sub-cases. One level was copied. |
+| "More than one clone template is marked as the default" | Untick **Default for its object** on all but one template of that object. Until then no default is used. |
+| "is the default clone template …, and only an admin can change what it holds" | Save your plan under another name, or ask someone with the `Deep_Clone_Admin` permission set. |
+| "The default clone template … is part of this request although the request did not name it" | The plan was refused, and the default template may be the reason. Ask for the clone "without a template". |
 | The Deep Clone button opens Coworker without a plan | Check that the skill is in your My Skills ([setup step 6](../README.md#setup)). |
 | A deployment of these classes is refused because of pending Apex jobs | A background clone is running. Wait until it is done, then deploy again. |
 | "this ID value isn't valid for the user" with `RecordTypeId` | You may not use the record type of the source. Say "leave the record type empty" or name one you can use. |
@@ -289,6 +315,23 @@ Added in version 15, also on 24 December 2026, after a third review, which liste
 - With nothing else open, "yes" after the question about a stopped job still continued it, with the agent and through Coworker, and "yes" to a plan still ran it.
 - Three more gaps of the kind the review named, found in a last read of the changed code and closed. A link that waits is emptied on the copy when its source has lost it in the meantime. A copy that can't be read back after its links were set gets a message of its own. The third is the template with the emptied address, above. The first two are covered by Apex tests only.
 
+Added in version 19, on 26 December 2026 (levels, the list limit, the default template and the check for automation):
+
+- 171 Apex tests in nine classes, 93% coverage.
+- A case with sub-cases three levels down, copied with "all levels". Each level landed under the copy of its parent. Run in the org and rolled back.
+- A chain of ten cases. Nine were copied, and the plan named the list that holds records below level 8.
+- 25 related lists in one plan: accepted. A 26th: refused, with the number and what was found so far.
+- A tree of 27 records over 25 lists and four levels, copied in the background and compared with the source list by list.
+- An account with 450 contacts and three levels of cases, 551 records. Done in 53 seconds. The contacts were saved in three parts, and the check for automation didn't take the clone's own earlier parts for automation.
+- An opportunity that is given a contact, so that Salesforce adds a contact role by itself. The clone stopped and saved nothing. With the list left out it made one record. With the list accepted it made two contact roles.
+- Events with invitees, copied without a false alarm.
+- A default template: used and named when the request named none, not used on "without a template", and marked in the list of templates. Replacing it was refused for a standard user and allowed with `Deep_Clone_Admin`.
+- All of the above in conversations with the agent, with the calls read from the traces.
+- Through Coworker: the message the button sends, for a case with a default template; "with all levels of its sub-cases"; and the automation stop with "copy the contact roles in addition". The first Coworker run showed that the skill needed to know the new options: it had sent "all" for "all levels". The skill text was changed and the three runs repeated.
+- The earlier cases again with the old limit of 3 levels, with the same results.
+
+**Not tested in version 19:** the check for automation against a real trigger or flow (it was run against the contact role that Salesforce adds by itself), an org with Shared Activities, anything CPQ, ticking **Default for its object** by hand on the tab, and clicking the button (its message was sent to Coworker from the command line).
+
 **Not tested:** installing into a second org, an org with many real triggers and flows, and typing in the Agentforce panel by hand (the agent itself was tested from the command line). In version 15 the wait for a locked record was run live, but the lock was simulated: a test trigger refused the part with the text Salesforce uses for a locked row. A real lock held by another user was not tested. Five things are covered by the Apex tests only: giving up while the job itself is locked, a job started by an earlier version, a copy that automation deletes during a normal run of up to 500 records, a waiting link whose source lost it while the clone ran, and a copy that can't be read back after its links were set. The 5,000-record clones ran in an org with duplicate rules, but without other automation on contacts. The full list is in the [agent spec](AGENT_SPEC.md#tested-2026-12-23).
 
 ## What's in this repository
@@ -305,7 +348,7 @@ Added in version 15, also on 24 December 2026, after a third review, which liste
 | `force-app/main/default/lwc/deepCloneButton` and `quickActions` | The Deep Clone button for accounts, opportunities and cases |
 | `force-app/main/default/layouts` | The page layouts of the three objects above |
 | `force-app/main/default/notificationtypes` | The notification for a background clone that is done, has failed or has stopped |
-| `force-app/main/default/permissionsets` | `Deep_Clone_User` |
+| `force-app/main/default/permissionsets` | `Deep_Clone_User` for everyone who clones, `Deep_Clone_Admin` for whoever sets default templates |
 | `skill/` | The Coworker skill and the script that deploys it |
 | `scripts/` | The smoke test and the clean-up script |
 | `docs/AGENT_SPEC.md` | Design, rules and test record |

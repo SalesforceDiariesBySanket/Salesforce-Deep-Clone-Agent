@@ -131,6 +131,17 @@ private class DeepCloneTemplateTest {
         Assert.areEqual(0, [SELECT COUNT() FROM Clone_Template__c WITH SYSTEM_MODE], 'Nothing was saved.');
     }
 
+    @isTest
+    static void shouldRefuseTheName_WhenItIsTheWordForNoTemplate() {
+        DeepClonePreview.Response p = DeepCloneTestData.preview(renewal());
+        Test.startTest();
+        DeepCloneTemplate.Response r = DeepCloneTestData.saveTemplate(p.jobNumber, 'None', false);
+        Test.stopTest();
+        Assert.isFalse(r.ok, r.message);
+        Assert.isTrue(r.message.contains('in a clone request that word asks for no template'), r.message);
+        Assert.areEqual(0, [SELECT COUNT() FROM Clone_Template__c WITH SYSTEM_MODE], 'Nothing was saved.');
+    }
+
     // ---- listing ----------------------------------------------------------------------------
 
     @isTest

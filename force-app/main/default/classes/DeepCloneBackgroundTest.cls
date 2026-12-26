@@ -303,7 +303,43 @@ private class DeepCloneBackgroundTest {
         Assert.isTrue(done.Result__c.contains('Case > AccountId'), done.Result__c);
     }
 
+    @isTest
+    static void shouldCopyEveryLevel_WhenAListThatGoesOnIsCopiedInParts() {
+        Id child = [SELECT Id FROM Case WHERE Subject = 'Child case'].Id;
+        DeepCloneTestData.save(new List<SObject>{ new Case(Subject = 'Grandchild case', ParentId = child) });
+        DeepClonePreview.Request q = DeepCloneTestData.request([SELECT Id FROM Case WHERE Subject = 'Parent case'].Id);
+        q.maxDepth = 8;
+        q.includeChildren = 'Cases*';
+        q.setFields = 'Case.SuppliedName=copy';
+        q.backgroundAbove = 0;
+        start(q);
+        Clone_Job__c done = runToTheEnd(1);
+        Assert.areEqual('Done', done.Status__c, '' + done.Error__c);
+        Assert.areEqual(3, done.Record_Count__c, 'The case, its sub-case and the sub-case of that one.');
+        Case lowest = [SELECT Parent.Subject, Parent.SuppliedName, Parent.ParentId FROM Case WHERE Subject = 'Grandchild case' AND SuppliedName = 'copy'];
+        Assert.areEqual('Child case', lowest.Parent.Subject, 'Each level hangs under the level above it.');
+        Assert.areEqual('copy', lowest.Parent.SuppliedName, 'Under the copy of it, not under the original.');
+        Assert.areEqual(done.New_Root_Id__c, lowest.Parent.ParentId, 'And that one under the new top case.');
+    }
+
     // ---- failures ---------------------------------------------------------------------------
+
+    @isTest
+    static void shouldDeleteWhatItMade_WhenAutomationFilledAListOfThePlan() {
+        Opportunity deal = [SELECT Id FROM Opportunity WHERE Name = 'Open deal'];
+        insert new OpportunityContactRole(OpportunityId = deal.Id, ContactId = [SELECT Id FROM Contact WHERE LastName = 'Worker'].Id);
+        // A deal that names its first contact gets a contact role from Salesforce itself when it is saved.
+        DeepClonePreview.Request q = DeepCloneTestData.request(deal.Id);
+        q.setFields = 'Name=Deal copy; ContactId=' + [SELECT Id FROM Contact WHERE LastName = 'Boss'].Id;
+        q.backgroundAbove = 0;
+        start(q);
+        Assert.areEqual(1, [SELECT COUNT() FROM OpportunityContactRole WHERE Opportunity.Name = 'Deal copy'], 'The first part made the deal, and Salesforce its contact role.');
+        Clone_Job__c failed = runToTheEnd(200);
+        Assert.areEqual('Failed', failed.Status__c, '' + failed.Result__c);
+        Assert.isTrue(failed.Error__c.contains('made 1 OpportunityContactRole record of its own'), failed.Error__c);
+        Assert.areEqual(0, [SELECT COUNT() FROM Opportunity WHERE Name = 'Deal copy'], 'The new deal was deleted again.');
+        Assert.areEqual(1, [SELECT COUNT() FROM OpportunityContactRole], 'Only the contact role of the source is left.');
+    }
 
     @isTest
     static void shouldDeleteWhatItMade_WhenAPartFails() {
