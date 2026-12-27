@@ -59,9 +59,11 @@ private class DeepClonePlanTest {
         q.includeChildren = 'all';
         q.excludeChildren = 'Cases';
         DeepClonePreview.Response r = preview(q);
-        assertSays(r, 'Contacts (Contact): 2 [requested]');
-        assertSays(r, 'Opportunities (Opportunity): 2 [requested]');
-        assertSilentAbout(r, 'Cases (Case): 2 [requested]');
+        // With everything asked for, a list of the plan is its name and its number, and the line ends there.
+        assertSays(r, '- Contacts (Contact): 2\n');
+        assertSays(r, '- Opportunities (Opportunity): 2\n');
+        assertSilentAbout(r, '- Cases (Case): 2\n');
+        assertSays(r, 'NOT copied, because the request leaves them out:\n- Cases (Case): 2 records');
         String saved = [SELECT Plan__c FROM Clone_Job__c WITH SYSTEM_MODE].Plan__c;
         Assert.isTrue(saved.contains('contacts'), 'The saved plan names the lists the user saw: ' + saved);
     }
@@ -70,7 +72,7 @@ private class DeepClonePlanTest {
     static void shouldCopyTheList_WhenOnlyAFilterNamesIt() {
         DeepClonePreview.Request q = plan();
         q.childFilters = 'Opportunities=IsClosed = false';
-        assertSays(preview(q), 'Opportunities (Opportunity): 1 [requested] [filter: IsClosed = false]');
+        assertSays(preview(q), '- Opportunities (Opportunity): 1 [requested] [filter: IsClosed = false; NOT copied because they do not fit: 1]');
     }
 
     @isTest
@@ -99,8 +101,9 @@ private class DeepClonePlanTest {
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'all';
         DeepClonePreview.Response r = preview(q);
-        assertSays(r, 'could not be checked for records and are NOT included');
-        assertSilentAbout(r, 'Contacts (Contact): 2 [requested]');
+        assertSays(r, 'NOT copied, because the plan stops at the most that Salesforce lets one request read:\n- Not looked at: what lies below the record itself');
+        assertSays(r, 'Whether records lie there is not known.');
+        Assert.areEqual(1, r.recordCount, 'A list that nobody looked at is not in the plan: ' + r.summary);
     }
 
     @isTest
@@ -232,7 +235,9 @@ private class DeepClonePlanTest {
         DeepClonePlan.rulesForTest = new List<Clone_Rule__mdt>{ rule('Case', null) };
         DeepClonePreview.Request q = plan();
         q.includeChildren = 'all';
-        assertSilentAbout(preview(q), 'Cases (Case): 2 [requested]');
+        DeepClonePreview.Response r = preview(q);
+        assertSilentAbout(r, '- Cases (Case): 2\n');
+        assertSays(r, '- Cases (Case): never copied');
     }
 
     @isTest
